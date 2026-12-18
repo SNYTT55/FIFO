@@ -1220,6 +1220,7 @@ function doCheck() {
     });
 
     const isPureNumber = /^\d+$/.test(q);
+    const numQuery = isPureNumber ? String(parseInt(q, 10)) : "";
     let isDiscoveryMode = false;
 
     let matches = activeItems.filter(i => {
@@ -1230,9 +1231,26 @@ function doCheck() {
         const getSubCat = String(i.subCat ?? "").toLowerCase();
 
         if (isPureNumber) {
-            return getBarcode.includes(q);
+            const idDigits = getId.match(/(\d+)$/);
+            const idNum = idDigits ? String(parseInt(idDigits[1], 10)) : "";
+            const barcodeMatch = q.length >= 4
+                ? getBarcode.includes(q)
+                : getBarcode === q;
+
+            return (
+                getId.includes(q) ||
+                (numQuery && idNum === numQuery) ||
+                barcodeMatch
+            );
         }
-        return getId.includes(q) || getName.includes(q) || getBarcode.includes(q) || getTags.includes(q) || getSubCat.includes(q);
+
+        return (
+            getId.includes(q) ||
+            getName.includes(q) ||
+            getBarcode.includes(q) ||
+            getTags.includes(q) ||
+            getSubCat.includes(q)
+        );
     });
 
     matches.sort((a, b) => {
@@ -1260,7 +1278,7 @@ function doCheck() {
         <div style="background:${boardBg}; color:${isDiscoveryMode ? "#000" : "#fff"}; padding:15px; margin:10px 0 20px 0; display:flex; justify-content:space-between; align-items:center; box-shadow: 6px 6px 0px #eee;">
             <div class="mono">
                 <div style="font-size: 10px; opacity: 0.6; margin-bottom: 5px;">
-                    ${isPureNumber ? "BARCODE_MODE" : (isDiscoveryMode ? "CATEGORY_MATCHED" : "DATABASE_CHECK")}
+                    ${isPureNumber ? "ID_OR_BARCODE" : (isDiscoveryMode ? "CATEGORY_MATCHED" : "DATABASE_CHECK")}
                 </div>
                 <div style="font-size: 28px; font-weight: 900; letter-spacing: -1px;">MATCHED: ${matches.length}</div>
             </div>
@@ -1304,7 +1322,6 @@ function doCheck() {
         </div>
     `;
 }
-
 function getRecommended() {
     const cat = document.getElementById("pick-cat").value;
     const sub = document.getElementById("pick-sub").value;
