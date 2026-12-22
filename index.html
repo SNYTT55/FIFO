@@ -651,7 +651,7 @@
 </nav>
 
 <script>
-const API_URL = "https://script.google.com/macros/s/AKfycbxGx6H2Gj7RfiuhhD7RA7f9_XtU140qnGh1x9_zd70vw8d2T8FFFaOWJpKft8ZZCJQf/exec";
+// GAS hosted mode uses google.script.run; no external API URL is required.
 
 let db = [];
 let cfg = {
@@ -659,6 +659,11 @@ let cfg = {
     subCats: {}
 };
 let activeCat = "";
+
+
+// All user/Sheet supplied text is escaped before it enters HTML templates.
+function htmlEscape(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function safeInlineId(value) { const s=String(value ?? ''); return /^[A-Za-z0-9_-]+$/.test(s) ? s : ''; }
 
 /* --- 共用工具函式：日期清理、效期推算、編號產生 --- */
 function localToday() {
@@ -724,6 +729,7 @@ let changedDuringSync = false;
 let configPending = false;
 let loaded = false;
 let syncConflict = false;
+let lastConflict = null;
 
 function syncLabel(message, showReload = false) {
     let el = document.getElementById("retail-sync-status");
@@ -746,6 +752,7 @@ function syncLabel(message, showReload = false) {
         btn.onclick = () => {
             if (!confirm("確定放棄本地未同步變更並重新從雲端載入？（建議先匯出備份）")) return;
             syncConflict = false;
+            document.getElementById("retail-conflict-review")?.remove();
             pending = [];
             configPending = false;
             localStorage.removeItem(PENDING_KEY);
@@ -753,6 +760,41 @@ function syncLabel(message, showReload = false) {
         };
         el.appendChild(btn);
     }
+}
+
+function showConflictReview(result) {
+    // Informational only: never silently replace either version.
+    const previous = document.getElementById('retail-conflict-review');
+    if (previous) previous.remove();
+    const panel = document.createElement('section');
+    panel.id = 'retail-conflict-review';
+    panel.style.cssText = 'position:fixed;inset:8% 5%;max-width:650px;margin:auto;z-index:10001;background:#fff;color:#000;border:3px solid #000;box-shadow:0 0 0 9999px #0008;padding:18px;overflow:auto;font:12px monospace;';
+    const title = document.createElement('h3');
+    title.textContent = 'SYNC CONFLICT · 雙方資料未被覆蓋';
+    panel.appendChild(title);
+    const conflicts = result.conflicts || [];
+    const cloud = (result.snapshot?.db || []).concat(result.snapshot?.archive || []);
+    conflicts.forEach(c => {
+        const localItem = db.find(x => String(x.id) === String(c.id));
+        const cloudItem = cloud.find(x => String(x.id) === String(c.id));
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space:pre-wrap;word-break:break-word;border-top:1px solid #ccc;padding:10px 0;';
+        pre.textContent = `ID: ${c.id} (${c.reason})\nLOCAL:\n${JSON.stringify(localItem ?? '(deleted)',null,2)}\nCLOUD:\n${JSON.stringify(cloudItem ?? '(missing)',null,2)}`;
+        panel.appendChild(pre);
+    });
+    const note = document.createElement('p');
+    note.textContent = '請先匯出本機備份，再決定是否放棄本機待同步變更。此視窗不會自動合併或覆蓋資料。';
+    panel.appendChild(note);
+    const exportBtn = document.createElement('button');
+    exportBtn.textContent = 'EXPORT LOCAL BACKUP';
+    exportBtn.onclick = exportDataToFile;
+    panel.appendChild(exportBtn);
+    const close = document.createElement('button');
+    close.textContent = 'CLOSE · KEEP PENDING';
+    close.style.marginLeft = '12px';
+    close.onclick = () => panel.remove();
+    panel.appendChild(close);
+    document.body.appendChild(panel);
 }
 
 function localPersist() {
@@ -879,6 +921,7 @@ async function flushChanges() {
         });
         if (!res || !res.ok) {
             if (res?.error === "CONFLICT" || res?.error === "PARTIAL_WRITE") syncConflict = true;
+            if (res?.error === "CONFLICT") { lastConflict = res; showConflictReview(res); }
             syncLabel(
                 res?.error === "CONFLICT" ? "CONFLICT · export backup; resolve before retry" :
                 res?.error === "PARTIAL_WRITE" ? "PARTIAL WRITE · stop and inspect Sheets; export backup" :
@@ -949,13 +992,15 @@ function save() {
 /* --- 辭典管理 --- */
 function renderDict() {
     const catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
-    document.getElementById("dict-cat-list").innerHTML = catList.map(item => `
-        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" onclick="selectCatForSub('${item}')">
-            <span>${item}</span>
-            <span class="del-btn" onclick="event.stopPropagation(); delDict('cat', '${item}')">✘</span>
+    document.getElementById("dict-cat-list").innerHTML = catList.map((item, index) => `
+        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" data-cat-index="${index}">
+            <span>${htmlEscape(item)}</span>
+            <span class="del-btn" data-delete-cat="${index}">✘</span>
         </div>
     `).join("");
 
+    document.querySelectorAll('#dict-cat-list [data-cat-index]').forEach(el => el.addEventListener('click', () => selectCatForSub(catList[Number(el.dataset.catIndex)])));
+    document.querySelectorAll('#dict-cat-list [data-delete-cat]').forEach(el => el.addEventListener('click', ev => { ev.stopPropagation(); delDict('cat', catList[Number(el.dataset.deleteCat)]); }));
     const subListBox = document.getElementById("dict-sub-list");
     const subInputGroup = document.getElementById("sub-input-group");
     const titleLabel = document.getElementById("current-selected-cat");
@@ -977,12 +1022,13 @@ function renderDict() {
     const subData = cfg.subCats[activeCat] || "";
     const subList = subData.split(",").map(s => s.trim()).filter(Boolean);
 
-    subListBox.innerHTML = subList.map(item => `
+    subListBox.innerHTML = subList.map((item, index) => `
         <div class="dict-row">
-            <span>${item}</span>
-            <span class="del-btn" onclick="delDict('sub', '${item}')">✘</span>
+            <span>${htmlEscape(item)}</span>
+            <span class="del-btn" data-delete-sub="${index}">✘</span>
         </div>
     `).join("") || '<div style="padding:10px; color:#ccc; font-size:10px; text-align:center;">NO_SUB_DEFINED</div>';
+    subListBox.querySelectorAll('[data-delete-sub]').forEach(el => el.addEventListener('click', () => delDict('sub', subList[Number(el.dataset.deleteSub)])));
 }
 
 function selectCatForSub(catName) {
@@ -1020,6 +1066,7 @@ function addDict(type) {
 }
 
 function delDict(type, val) {
+    if (!confirm(`確定刪除「${val}」辭典定義？`)) return;
     if (type === "cat") {
         let catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
         cfg.cats = catList.filter(i => i !== val).join(",");
@@ -1071,7 +1118,7 @@ function updateInSubOptions() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subEl.innerHTML = `<option value="未分類">▹</option>` +
-        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${htmlEscape(s)}">${htmlEscape(s)}</option>`).join("");
 }
 
 function updatePickSub() {
@@ -1099,7 +1146,7 @@ function updatePickSub() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subS.innerHTML = '<option value="">▹</option>' +
-        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${htmlEscape(s)}">${htmlEscape(s)}</option>`).join("");
 
     getRecommended();
 }
@@ -1133,10 +1180,7 @@ function refresh() {
         }
     });
 
-    if (needsSave) {
-        console.log("SYSTEM: OLD_DATA_UPGRADED_TO_NEW_FORMAT");
-        save();
-    }
+    if (needsSave) console.log("Legacy display numbering normalized locally; explicit save required.");
 
     if (typeof cfg.subCats === "string") {
         console.log("偵測到舊版子分類格式，正在啟動自動遷移...");
@@ -1151,21 +1195,21 @@ function refresh() {
                 }
             }
         });
-        save();
+        console.log("Legacy subcategories migrated in memory; explicit save required.");
     }
 
     const inCat = document.getElementById("in-cat");
     if (inCat) {
         inCat.innerHTML = '<option value="">┈1161</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
     }
 
     const pickCat = document.getElementById("pick-cat");
     if (pickCat) {
         pickCat.innerHTML = '<option value=""> ▼ CATEGORY ▼</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
     }
 
     updatePickSub();
@@ -1175,6 +1219,7 @@ function refresh() {
 
 /* --- 新增、編輯、刪除、使用、完成 --- */
 function openEntry() {
+    if (!loaded) { alert("請等待雲端資料載入完成"); return; }
     const overlay = document.getElementById("entry-overlay");
     if (overlay) overlay.style.display = "block";
 
@@ -1188,7 +1233,7 @@ function openEntry() {
     if (inCat) {
         inCat.innerHTML = '<option value="">   ▼</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
         inCat.selectedIndex = 0;
         updateInSubOptions();
     }
@@ -1215,6 +1260,7 @@ function closeEntry() {
 }
 
 function saveEntry() {
+    if (!loaded) return alert("請等待雲端資料載入完成");
     const eid = document.getElementById("edit-id").value;
     const cat = document.getElementById("in-cat").value;
     if (!cat) return alert("請先選擇大分類項目");
@@ -1472,20 +1518,20 @@ function doCheck() {
                         <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap;">
                             ${isUsing ? '<span style="background:#000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">ACTIVE</span>' : ""}
                             ${isExpired ? '<span style="background:#ff0000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">EXPIRED</span>' : ""}
-                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${i.subCat || ""}</span>
-                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${i.id || ""}</span>
-                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${tag.trim()}</span>`).join(" ") : ""}
+                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${htmlEscape(i.subCat || "")}</span>
+                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
+                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${htmlEscape(tag.trim())}</span>`).join(" ") : ""}
                         </div>
                         <div class="mono" style="font-size: 15px; font-weight: 800; color: ${isExpired ? "#ff0000" : "#000"}; opacity: ${isUsing ? "1" : "0.8"};">
-                            ${isExpired ? "⚠️ " : ""}${i.name}
+                            ${isExpired ? "⚠️ " : ""}${htmlEscape(i.name)}
                         </div>
                         <div class="mono" style="font-size: 10px; color: ${expColor}; margin-top: 4px; font-weight: ${isExpired ? "900" : "normal"};">
-                            EXP:${finalExp} ${isExpired ? "‼️" : ""}
+                            EXP:${htmlEscape(finalExp)} ${isExpired ? "‼️" : ""}
                         </div>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center; padding-top: 10px;">
-                        <button type="button" onclick="editItem('${i.id}')" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
-                        ${!isUsing ? `<button type="button" onclick="useItem('${i.id}'); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
+                        <button type="button" onclick="editItem('${safeInlineId(i.id)}')" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
+                        ${!isUsing ? `<button type="button" onclick="useItem('${safeInlineId(i.id)}'); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
                     </div>
                 </div>`;
             }).join("")}
@@ -1539,14 +1585,14 @@ function getRecommended() {
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <div>
-                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${i.subCat || ""}</span>
-                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${i.id || ""}</span>
-                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${i.name}</span>
+                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${htmlEscape(i.subCat || "")}</span>
+                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
+                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${htmlEscape(i.name)}</span>
                     <div class="mono" style="font-size: 10px; color: ${isAutoExp ? "#ff9800" : "#aaa"}; margin-top: 6px; font-weight: bold;">
-                        &gt; EXP:${finalExp} ${isAutoExp ? "⁉️" : ""}
+                        &gt; EXP:${htmlEscape(finalExp)} ${isAutoExp ? "⁉️" : ""}
                     </div>
                 </div>
-                <button type="button" onclick="quickUse('${i.id}')" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
+                <button type="button" onclick="quickUse('${safeInlineId(i.id)}')" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
             </div>
         </div>`;
     }).join("") : `<div class="mono" style="padding:30px; text-align:center; color:#aaa; border:1px dashed #aaa;">[ DATABASE_QUERY_EMPTY ]</div>`;
@@ -1604,23 +1650,23 @@ function renderVault() {
                         return `
                         <div class="item-line" style="flex-direction: column; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(0,0,0,0.1); background: ${isExpired ? "rgba(255,0,0,0.05)" : "rgba(255, 247, 5, 0.11)"};">
                             <div style="width: 100%; display: flex; align-items: flex-start; line-height: 1;">
-                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
-                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
+                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${htmlEscape(i.subCat || "")}</span>
+                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
                                 <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; letter-spacing: -0.5px; color: ${isExpired ? "#ff0000" : "#000"};">
-                                    ${isExpired ? "⚠️ " : ""}${i.name}
+                                    ${isExpired ? "⚠️ " : ""}${htmlEscape(i.name)}
                                 </span>
                             </div>
                             <div style="width: 100%; display: flex; justify-content: space-between; align-items: center; margin-top: -15px;">
                                 <div class="mono" style="font-size: 10px;">
                                     <div style="margin-top: 6px;">
                                         <span style="color: #999;">⏭︎⏭︎</span>
-                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${finalExp}</span>
-                                        <span style="color:#666; font-size: 10px; font-weight: bold;">(<span style="font-size: 16px; color: #ff0000; font-weight: 900;">${days}</span>days)</span>
+                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${htmlEscape(finalExp)}</span>
+                                        <span style="color:#666; font-size: 10px; font-weight: bold;">(<span style="font-size: 16px; color: #ff0000; font-weight: 900;">${htmlEscape(days)}</span>days)</span>
                                     </div>
                                 </div>
                                 <div style="display: flex; gap: 8px;">
-                                    <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
-                                    <button type="button" onclick="finishItem('${i.id}')" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
+                                    <button type="button" onclick="editItem('${safeInlineId(i.id)}')" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
+                                    <button type="button" onclick="finishItem('${safeInlineId(i.id)}')" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
                                 </div>
                             </div>
                         </div>`;
@@ -1637,7 +1683,7 @@ function renderVault() {
             <div style="margin-top: 25px;">
                 ${Object.keys(grouped).map(cat => `
                     <div class="shelf-container" style="border-color: #ddd;">
-                        <div class="shelf-label" style="background: #888;">${cat.toUpperCase()}</div>
+                        <div class="shelf-label" style="background: #888;">${htmlEscape(cat.toUpperCase())}</div>
                         <div style="padding-top: 5px;">
                             ${grouped[cat].map(i => {
                                 const hasExplicitExp = Boolean(i.expiry && String(i.expiry).trim() !== "");
@@ -1649,19 +1695,19 @@ function renderVault() {
                                 return `
                                 <div class="item-line" style="flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 0; border-bottom: 1px solid #eee; ${expiredStyle}">
                                     <div style="width: 100%; display: flex; align-items: flex-start;">
-                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
-                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
+                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${htmlEscape(i.subCat || "")}</span>
+                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
                                         <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; color: ${isExpired ? "#999" : "#000"};">
-                                            ${i.name}
+                                            ${htmlEscape(i.name)}
                                         </span>
                                     </div>
                                     <div style="width: 100%; display: flex; justify-content: space-between; align-items: flex-end; margin-top: -10px;">
                                         <div class="mono" style="font-size: 10px; color: ${isExpired ? "#ccc" : (isAutoExp ? "#ff9800" : "#ccc")};">
-                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${finalExp} ${isAutoExp ? "(*)" : ""}
+                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${htmlEscape(finalExp)} ${isAutoExp ? "(*)" : ""}
                                         </div>
                                         <div style="display: flex; gap: 8px;">
-                                            <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
-                                            <button type="button" onclick="useItem('${i.id}')" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
+                                            <button type="button" onclick="editItem('${safeInlineId(i.id)}')" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
+                                            <button type="button" onclick="useItem('${safeInlineId(i.id)}')" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
                                         </div>
                                     </div>
                                 </div>`;
@@ -1700,7 +1746,7 @@ function renderArchiveLog() {
                 const rawDate = (i.finishDate || "00000000").replace(/-/g, "");
                 return `
                 <div style="margin-bottom: 2px; display: flex; align-items: baseline; letter-spacing: -0.5px;">
-                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${rawDate}</span>
+                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${htmlEscape(rawDate)}</span>
                     <span style="
                         color: #009900;
                         font-size: 11px;
@@ -1708,7 +1754,7 @@ function renderArchiveLog() {
                         flex-grow: 1;
                         text-transform: uppercase;
                     ">
-                        ${i.name}
+                        ${htmlEscape(i.name)}
                     </span>
                     <span style="color: #002200; font-size: 9px;">[X]</span>
                 </div>`;
@@ -1759,33 +1805,23 @@ function exportDataToFile() {
 function importDataFromFile(event) {
     const file = event.target.files[0];
     if (!file) return;
-
     const reader = new FileReader();
-    reader.onload = function (e) {
+    reader.onload = e => {
         try {
             const json = JSON.parse(e.target.result);
-            const importedDb = json.db || (Array.isArray(json) ? json : null);
-
-            if (!importedDb) {
-                throw new Error("INVALID_FORMAT");
-            }
-
-            if (confirm(`DETECTED: ${importedDb.length} RECORDS. OVERWRITE CURRENT DATABASE?`)) {
-                db = importedDb;
-                if (json.cfg) {
-                    cfg = json.cfg;
-                }
-                localPersist();
-                refresh();
-                alert("備份已載入記憶體，但未覆寫雲端。請先匯出備份並逐筆確認；重新整理會回到雲端版本。");
-            }
+            const imported = Array.isArray(json) ? json : json.db;
+            if (!Array.isArray(imported) || imported.some(x => !x || typeof x !== 'object' || !x.id || !x.name)) throw Error('INVALID_FORMAT');
+            const ids = imported.map(x => String(x.id));
+            if (new Set(ids).size !== ids.length) throw Error('DUPLICATE_IDS');
+            const currentIds = new Set(db.map(x => String(x.id)));
+            const overlap = ids.filter(id => currentIds.has(id)).length;
+            alert(`BACKUP PREVIEW ONLY\n檔案：${imported.length} 筆\n與目前資料相同 ID：${overlap} 筆\n\n為保護雙向同步，未修改本機或雲端資料。請保留備份並逐筆比對後再匯入。`);
         } catch (err) {
-            alert("CRITICAL_ERROR: FILE_CORRUPTED_OR_INVALID");
-            console.error(err);
+            alert('INVALID BACKUP: ' + err.message);
         }
     };
     reader.readAsText(file);
-    event.target.value = "";
+    event.target.value = '';
 }
 
 window.onload = () => {
