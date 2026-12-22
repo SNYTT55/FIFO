@@ -651,7 +651,7 @@
 </nav>
 
 <script>
-// GAS hosted mode uses google.script.run; no external API URL is required.
+const API_URL = "https://script.google.com/macros/s/AKfycbxGx6H2Gj7RfiuhhD7RA7f9_XtU140qnGh1x9_zd70vw8d2T8FFFaOWJpKft8ZZCJQf/exec";
 
 let db = [];
 let cfg = {
@@ -660,17 +660,7 @@ let cfg = {
 };
 let activeCat = "";
 
-
-// All user/Sheet supplied text is escaped before it enters HTML templates.
-function htmlEscape(value) { return String(value ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function safeInlineId(value) { const s=String(value ?? ''); return /^[A-Za-z0-9_-]+$/.test(s) ? s : ''; }
-
 /* --- 共用工具函式：日期清理、效期推算、編號產生 --- */
-function localToday() {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
 function cleanDateStr(dateStr) {
     if (!dateStr) return "";
     const str = String(dateStr);
@@ -678,15 +668,6 @@ function cleanDateStr(dateStr) {
         return str.split("T")[0];
     }
     return str.substring(0, 10);
-}
-
-function stableJson(value) {
-    if (Array.isArray(value)) return "[" + value.map(stableJson).join(",") + "]";
-    if (value && typeof value === "object") {
-        const keys = Object.keys(value).sort();
-        return "{" + keys.map(k => JSON.stringify(k) + ":" + stableJson(value[k])).join(",") + "}";
-    }
-    return JSON.stringify(value ?? "");
 }
 
 function getFallbackExpiry(item, fallbackWhenMissing = "--") {
@@ -699,6 +680,7 @@ function getFallbackExpiry(item, fallbackWhenMissing = "--") {
         const month = parseInt(parts[1], 10);
         const day = parseInt(parts[2], 10);
         if (!isNaN(year) && !isNaN(month) && !isNaN(day)) {
+            // 若為 02-29 推算三年後非閏年，自動調整為 02-28
             const targetYear = year + 3;
             const daysInMonth = new Date(targetYear, month, 0).getDate();
             const safeDay = Math.min(day, daysInMonth);
@@ -709,10 +691,21 @@ function getFallbackExpiry(item, fallbackWhenMissing = "--") {
 }
 
 function generateNextId() {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-        return "TMP-" + crypto.randomUUID();
-    }
-    return "TMP-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+    if (!db || db.length === 0) return "R-001";
+
+    let maxNum = 0;
+    db.forEach(item => {
+        const idStr = String(item.id || "").trim();
+        if (idStr.startsWith("R-")) {
+            const num = parseInt(idStr.replace(/^R-/, ""), 10);
+            if (!isNaN(num) && num > maxNum) {
+                maxNum = num;
+            }
+        }
+    });
+
+    const nextNum = maxNum + 1;
+    return "R-" + String(nextNum).padStart(3, "0");
 }
 
 function toggleScanner() {
@@ -720,287 +713,79 @@ function toggleScanner() {
 }
 
 /* --- 雲端與本地儲存 --- */
-const HOSTED = typeof google !== "undefined" && !!google.script && !!google.script.run;
-const PENDING_KEY = "retail_pending_v3";
-let baseline = { db: [], archive: [], cfg: { cats: "", subCats: {} }, versions: {}, cfgVersion: "" };
-let pending = [];
-let syncing = false;
-let changedDuringSync = false;
-let configPending = false;
-let loaded = false;
-let syncConflict = false;
-let lastConflict = null;
-
-function syncLabel(message, showReload = false) {
-    let el = document.getElementById("retail-sync-status");
-    if (!el) {
-        el = document.createElement("div");
-        el.id = "retail-sync-status";
-        el.style.cssText = "position:fixed;bottom:72px;right:10px;z-index:9999;background:#000;color:#8f8;border:1px solid #8f8;padding:8px;font:11px monospace;max-width:85vw;display:flex;align-items:center;gap:8px;";
-        document.body.appendChild(el);
-    }
-    el.innerHTML = "";
-    const text = document.createElement("span");
-    text.textContent = message;
-    el.appendChild(text);
-
-    if (showReload && HOSTED) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.textContent = "RELOAD_CLOUD";
-        btn.style.cssText = "background:#8f8;color:#000;border:none;padding:2px 6px;font:10px monospace;font-weight:900;cursor:pointer;flex-shrink:0;";
-        btn.onclick = () => {
-            if (!confirm("確定放棄本地未同步變更並重新從雲端載入？（建議先匯出備份）")) return;
-            syncConflict = false;
-            document.getElementById("retail-conflict-review")?.remove();
-            pending = [];
-            configPending = false;
-            localStorage.removeItem(PENDING_KEY);
-            loadFromCloud();
-        };
-        el.appendChild(btn);
-    }
-}
-
-function showConflictReview(result) {
-    // Informational only: never silently replace either version.
-    const previous = document.getElementById('retail-conflict-review');
-    if (previous) previous.remove();
-    const panel = document.createElement('section');
-    panel.id = 'retail-conflict-review';
-    panel.style.cssText = 'position:fixed;inset:8% 5%;max-width:650px;margin:auto;z-index:10001;background:#fff;color:#000;border:3px solid #000;box-shadow:0 0 0 9999px #0008;padding:18px;overflow:auto;font:12px monospace;';
-    const title = document.createElement('h3');
-    title.textContent = 'SYNC CONFLICT · 雙方資料未被覆蓋';
-    panel.appendChild(title);
-    const conflicts = result.conflicts || [];
-    const cloud = (result.snapshot?.db || []).concat(result.snapshot?.archive || []);
-    conflicts.forEach(c => {
-        const localItem = db.find(x => String(x.id) === String(c.id));
-        const cloudItem = cloud.find(x => String(x.id) === String(c.id));
-        const pre = document.createElement('pre');
-        pre.style.cssText = 'white-space:pre-wrap;word-break:break-word;border-top:1px solid #ccc;padding:10px 0;';
-        pre.textContent = `ID: ${c.id} (${c.reason})\nLOCAL:\n${JSON.stringify(localItem ?? '(deleted)',null,2)}\nCLOUD:\n${JSON.stringify(cloudItem ?? '(missing)',null,2)}`;
-        panel.appendChild(pre);
-    });
-    const note = document.createElement('p');
-    note.textContent = '請先匯出本機備份，再決定是否放棄本機待同步變更。此視窗不會自動合併或覆蓋資料。';
-    panel.appendChild(note);
-    const exportBtn = document.createElement('button');
-    exportBtn.textContent = 'EXPORT LOCAL BACKUP';
-    exportBtn.onclick = exportDataToFile;
-    panel.appendChild(exportBtn);
-    const close = document.createElement('button');
-    close.textContent = 'CLOSE · KEEP PENDING';
-    close.style.marginLeft = '12px';
-    close.onclick = () => panel.remove();
-    panel.appendChild(close);
-    document.body.appendChild(panel);
-}
-
-function localPersist() {
-    try {
-        localStorage.setItem("retail_db", JSON.stringify(db));
-        localStorage.setItem("retail_cfg", JSON.stringify(cfg));
-        localStorage.setItem(PENDING_KEY, JSON.stringify({ pending, configPending, baseline }));
-    } catch (e) {
-        syncLabel("LOCAL STORAGE FAILED: " + e.message);
-    }
-}
-
-function hostedCall(name, arg) {
-    return new Promise((resolve, reject) => {
-        if (!HOSTED) return reject(new Error("Requires Apps Script hosted HTML"));
-        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[name](arg);
-    });
-}
-
-function normalizeSnapshot(snap) {
-    return {
-        db: snap.db || [],
-        archive: snap.archive || [],
-        cfg: snap.cfg || { cats: "", subCats: {} },
-        versions: snap.versions || {},
-        cfgVersion: snap.cfgVersion || ""
-    };
-}
-
-function applySnapshot(snap) {
-    baseline = normalizeSnapshot(snap);
-    db = baseline.db.concat(baseline.archive).map(x => ({ ...x }));
-    cfg = JSON.parse(JSON.stringify(baseline.cfg));
-}
-
-function queueChanges() {
-    const original = new Map(baseline.db.concat(baseline.archive).map(x => [String(x.id), x]));
-    const current = new Map(db.map(x => [String(x.id), x]));
-    const ops = [];
-    for (const [id, item] of current) {
-        const old = original.get(id);
-        if (!old || stableJson(item) !== stableJson(old)) {
-            ops.push({ type: "upsert", id, item: { ...item }, base: old ? baseline.versions[id] : null });
-        }
-    }
-    for (const [id, old] of original) {
-        if (!current.has(id)) {
-            ops.push({ type: "delete", id, base: baseline.versions[id] });
-        }
-    }
-    pending = ops;
-    configPending = stableJson(cfg) !== stableJson(baseline.cfg);
-    localPersist();
-}
-
-async function loadFromCloud() {
-    try {
-        const saved = JSON.parse(localStorage.getItem(PENDING_KEY) || "{}");
-        const savedDb = JSON.parse(localStorage.getItem("retail_db") || "null");
-        const savedCfg = JSON.parse(localStorage.getItem("retail_cfg") || "null");
-        const hasPending = !!((saved.pending || []).length || saved.configPending);
-        const savedBaseline = saved.baseline || null;
-        if (!HOSTED) {
-            if (savedDb) db = savedDb;
-            if (savedCfg) cfg = savedCfg;
-            loaded = true;
+function loadFromCloud() {
+    console.log("正在從 Google 試算表同步資料...");
+    fetch(`${API_URL}?action=load`)
+        .then(res => res.json())
+        .then(data => {
+            if (data.db && Array.isArray(data.db)) {
+                db = data.db.map(item => ({
+                    ...item,
+                    expiry: cleanDateStr(item.expiry),
+                    buyDate: cleanDateStr(item.buyDate),
+                    openDate: cleanDateStr(item.openDate),
+                    finishDate: cleanDateStr(item.finishDate)
+                }));
+            }
+            if (data.cfg) {
+                cfg.cats = data.cfg.cats || "";
+                cfg.subCats = (data.cfg.subCats && typeof data.cfg.subCats === "object") ? data.cfg.subCats : {};
+            }
             refresh();
-            syncLabel("LOCAL ONLY · open Apps Script /exec to sync");
-            return;
-        }
-        const snap = normalizeSnapshot(await hostedCall("getSnapshot"));
-        applySnapshot(snap);
-        if (hasPending) {
-            if (savedBaseline && savedBaseline.versions) baseline = savedBaseline;
-            pending = saved.pending || [];
-            configPending = !!saved.configPending;
-            for (const op of pending) {
-                if (op.type === "delete") db = db.filter(x => String(x.id) !== op.id);
-                else {
-                    const idx = db.findIndex(x => String(x.id) === op.id);
-                    if (idx >= 0) db[idx] = op.item;
-                    else db.push(op.item);
-                }
+            console.log("同步完成！");
+        })
+        .catch(err => {
+            console.error("雲端載入失敗，改用本地暫存", err);
+            const localDb = localStorage.getItem("retail_db");
+            const localCfg = localStorage.getItem("retail_cfg");
+            if (localDb) {
+                try { db = JSON.parse(localDb); } catch (_) {}
             }
-            if (configPending && savedCfg) cfg = savedCfg;
-        }
-        loaded = true;
-        refresh();
-        localPersist();
-        syncLabel(hasPending ? "PENDING CHANGES · retrying" : "CLOUD LOADED");
-        if (hasPending) await flushChanges();
-    } catch (e) {
-        loaded = true;
-        try {
-            db = JSON.parse(localStorage.getItem("retail_db") || "[]");
-            cfg = JSON.parse(localStorage.getItem("retail_cfg") || '{"cats":"","subCats":{}}');
-            const saved = JSON.parse(localStorage.getItem(PENDING_KEY) || "{}");
-            if (saved.baseline) baseline = saved.baseline;
-            pending = saved.pending || [];
-            configPending = !!saved.configPending;
-        } catch (_) {}
-        refresh();
-        syncLabel("OFFLINE · local data only: " + e.message);
-    }
-}
-
-async function flushChanges() {
-    if (syncing || !HOSTED || !loaded || syncConflict) return;
-    if (!pending.length && !configPending) {
-        syncLabel("CLOUD UP TO DATE");
-        return;
-    }
-    syncing = true;
-    syncLabel("SYNCING · do not close this tab");
-    const sentOps = JSON.parse(JSON.stringify(pending));
-    const sentCfg = JSON.parse(JSON.stringify(cfg));
-    const sentConfigPending = configPending;
-    try {
-        const res = await hostedCall("syncChanges", {
-            ops: sentOps,
-            cfgChange: sentConfigPending,
-            cfg: sentCfg,
-            cfgBase: baseline.cfgVersion
-        });
-        if (!res || !res.ok) {
-            if (res?.error === "CONFLICT" || res?.error === "PARTIAL_WRITE") syncConflict = true;
-            if (res?.error === "CONFLICT") { lastConflict = res; showConflictReview(res); }
-            syncLabel(
-                res?.error === "CONFLICT" ? "CONFLICT · export backup; resolve before retry" :
-                res?.error === "PARTIAL_WRITE" ? "PARTIAL WRITE · stop and inspect Sheets; export backup" :
-                "SYNC FAILED · changes preserved: " + (res?.error || "unknown"),
-                res?.error === "CONFLICT"
-            );
-            return;
-        }
-        const latestDb = changedDuringSync ? JSON.parse(JSON.stringify(db)) : null;
-        const latestCfg = changedDuringSync ? JSON.parse(JSON.stringify(cfg)) : null;
-        const sentDb = new Map();
-        const oldDb = new Map(baseline.db.concat(baseline.archive).map(x => [String(x.id), x]));
-        sentOps.forEach(op => {
-            if (op.type === "delete") oldDb.delete(String(op.id));
-            else oldDb.set(String(op.id), op.item);
-        });
-        for (const [id, item] of oldDb) sentDb.set(id, stableJson(item));
-        applySnapshot(res.snapshot);
-        pending = [];
-        configPending = false;
-        if (changedDuringSync) {
-            const live = new Map(latestDb.map(x => [String(x.id), x]));
-            const allIds = new Set([...sentDb.keys(), ...live.keys()]);
-            for (const id of allIds) {
-                const liveItem = live.get(id);
-                if ((liveItem ? stableJson(liveItem) : null) === (sentDb.has(id) ? sentDb.get(id) : null)) continue;
-                const mapped = res.idMap?.[id] || id;
-                const idx = db.findIndex(x => String(x.id) === mapped);
-                if (!liveItem) {
-                    if (idx >= 0) db.splice(idx, 1);
-                } else {
-                    const item = { ...liveItem, id: mapped };
-                    if (idx >= 0) db[idx] = item;
-                    else db.push(item);
-                }
+            if (localCfg) {
+                try {
+                    const parsedCfg = JSON.parse(localCfg);
+                    cfg.cats = parsedCfg.cats || "";
+                    cfg.subCats = (parsedCfg.subCats && typeof parsedCfg.subCats === "object") ? parsedCfg.subCats : {};
+                } catch (_) {}
             }
-            cfg = latestCfg;
-            queueChanges();
-        }
-        localPersist();
-        refresh();
-        syncLabel(changedDuringSync ? "NEW CHANGES PENDING" : "CLOUD VERIFIED · saved");
-    } catch (e) {
-        syncLabel("SYNC FAILED · local changes preserved: " + e.message);
-    } finally {
-        syncing = false;
-        if (changedDuringSync) {
-            changedDuringSync = false;
-            if (pending.length || configPending) void flushChanges();
-        }
-    }
+            refresh();
+        });
 }
 
 function save() {
-    if (syncing) changedDuringSync = true;
-    if (!loaded) {
-        syncLabel("WAIT FOR INITIAL LOAD");
-        return;
-    }
-    queueChanges();
-    if (!HOSTED) {
-        syncLabel("LOCAL ONLY · pending changes not sent");
-        return;
-    }
-    void flushChanges();
+    localStorage.setItem("retail_db", JSON.stringify(db));
+    localStorage.setItem("retail_cfg", JSON.stringify(cfg));
+
+    fetch(API_URL, {
+        method: "POST",
+        mode: "no-cors",
+        headers: {
+            "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+            action: "save",
+            db: db,
+            cfg: cfg
+        })
+    })
+        .then(() => {
+            console.log("已同步至 Google 試算表");
+        })
+        .catch(err => {
+            console.error("同步雲端失敗", err);
+        });
 }
 
 /* --- 辭典管理 --- */
 function renderDict() {
     const catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
-    document.getElementById("dict-cat-list").innerHTML = catList.map((item, index) => `
-        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" data-cat-index="${index}">
-            <span>${htmlEscape(item)}</span>
-            <span class="del-btn" data-delete-cat="${index}">✘</span>
+    document.getElementById("dict-cat-list").innerHTML = catList.map(item => `
+        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" onclick="selectCatForSub('${item}')">
+            <span>${item}</span>
+            <span class="del-btn" onclick="event.stopPropagation(); delDict('cat', '${item}')">✘</span>
         </div>
     `).join("");
 
-    document.querySelectorAll('#dict-cat-list [data-cat-index]').forEach(el => el.addEventListener('click', () => selectCatForSub(catList[Number(el.dataset.catIndex)])));
-    document.querySelectorAll('#dict-cat-list [data-delete-cat]').forEach(el => el.addEventListener('click', ev => { ev.stopPropagation(); delDict('cat', catList[Number(el.dataset.deleteCat)]); }));
     const subListBox = document.getElementById("dict-sub-list");
     const subInputGroup = document.getElementById("sub-input-group");
     const titleLabel = document.getElementById("current-selected-cat");
@@ -1022,13 +807,12 @@ function renderDict() {
     const subData = cfg.subCats[activeCat] || "";
     const subList = subData.split(",").map(s => s.trim()).filter(Boolean);
 
-    subListBox.innerHTML = subList.map((item, index) => `
+    subListBox.innerHTML = subList.map(item => `
         <div class="dict-row">
-            <span>${htmlEscape(item)}</span>
-            <span class="del-btn" data-delete-sub="${index}">✘</span>
+            <span>${item}</span>
+            <span class="del-btn" onclick="delDict('sub', '${item}')">✘</span>
         </div>
     `).join("") || '<div style="padding:10px; color:#ccc; font-size:10px; text-align:center;">NO_SUB_DEFINED</div>';
-    subListBox.querySelectorAll('[data-delete-sub]').forEach(el => el.addEventListener('click', () => delDict('sub', subList[Number(el.dataset.deleteSub)])));
 }
 
 function selectCatForSub(catName) {
@@ -1066,7 +850,6 @@ function addDict(type) {
 }
 
 function delDict(type, val) {
-    if (!confirm(`確定刪除「${val}」辭典定義？`)) return;
     if (type === "cat") {
         let catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
         cfg.cats = catList.filter(i => i !== val).join(",");
@@ -1118,7 +901,7 @@ function updateInSubOptions() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subEl.innerHTML = `<option value="未分類">▹</option>` +
-        finalOptions.sort().map(s => `<option value="${htmlEscape(s)}">${htmlEscape(s)}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
 }
 
 function updatePickSub() {
@@ -1146,7 +929,7 @@ function updatePickSub() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subS.innerHTML = '<option value="">▹</option>' +
-        finalOptions.sort().map(s => `<option value="${htmlEscape(s)}">${htmlEscape(s)}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
 
     getRecommended();
 }
@@ -1180,7 +963,10 @@ function refresh() {
         }
     });
 
-    if (needsSave) console.log("Legacy display numbering normalized locally; explicit save required.");
+    if (needsSave) {
+        console.log("SYSTEM: OLD_DATA_UPGRADED_TO_NEW_FORMAT");
+        save();
+    }
 
     if (typeof cfg.subCats === "string") {
         console.log("偵測到舊版子分類格式，正在啟動自動遷移...");
@@ -1195,21 +981,21 @@ function refresh() {
                 }
             }
         });
-        console.log("Legacy subcategories migrated in memory; explicit save required.");
+        save();
     }
 
     const inCat = document.getElementById("in-cat");
     if (inCat) {
         inCat.innerHTML = '<option value="">┈1161</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
+                .map(c => `<option value="${c}">${c}</option>`).join("");
     }
 
     const pickCat = document.getElementById("pick-cat");
     if (pickCat) {
         pickCat.innerHTML = '<option value=""> ▼ CATEGORY ▼</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
+                .map(c => `<option value="${c}">${c}</option>`).join("");
     }
 
     updatePickSub();
@@ -1219,7 +1005,6 @@ function refresh() {
 
 /* --- 新增、編輯、刪除、使用、完成 --- */
 function openEntry() {
-    if (!loaded) { alert("請等待雲端資料載入完成"); return; }
     const overlay = document.getElementById("entry-overlay");
     if (overlay) overlay.style.display = "block";
 
@@ -1233,7 +1018,7 @@ function openEntry() {
     if (inCat) {
         inCat.innerHTML = '<option value="">   ▼</option>' +
             (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${htmlEscape(c)}">${htmlEscape(c)}</option>`).join("");
+                .map(c => `<option value="${c}">${c}</option>`).join("");
         inCat.selectedIndex = 0;
         updateInSubOptions();
     }
@@ -1260,7 +1045,6 @@ function closeEntry() {
 }
 
 function saveEntry() {
-    if (!loaded) return alert("請等待雲端資料載入完成");
     const eid = document.getElementById("edit-id").value;
     const cat = document.getElementById("in-cat").value;
     if (!cat) return alert("請先選擇大分類項目");
@@ -1368,7 +1152,7 @@ function finishItem(id) {
         const item = db.find(x => String(x.id) === String(id));
         if (item) {
             item.status = "已用完";
-            item.finishDate = localToday();
+            item.finishDate = new Date().toISOString().split("T")[0];
             save();
             refresh();
         }
@@ -1380,7 +1164,7 @@ function useItem(id) {
     if (!item) return;
 
     item.status = "使用中";
-    if (!item.openDate) item.openDate = localToday();
+    item.openDate = new Date().toISOString().split("T")[0];
     save();
     refresh();
 
@@ -1430,13 +1214,12 @@ function doCheck() {
         return;
     }
 
-    const today = localToday();
+    const today = new Date().toISOString().split("T")[0];
     const activeItems = db.filter(i => i && i.status !== "已用完").sort((a, b) => {
         return (b.status === "使用中" ? 1 : 0) - (a.status === "使用中" ? 1 : 0);
     });
 
     const isPureNumber = /^\d+$/.test(q);
-    const numQuery = isPureNumber ? String(parseInt(q, 10)) : "";
     let isDiscoveryMode = false;
 
     let matches = activeItems.filter(i => {
@@ -1447,26 +1230,9 @@ function doCheck() {
         const getSubCat = String(i.subCat ?? "").toLowerCase();
 
         if (isPureNumber) {
-            const idDigits = getId.match(/(\d+)$/);
-            const idNum = idDigits ? String(parseInt(idDigits[1], 10)) : "";
-            const barcodeMatch = q.length >= 4
-                ? getBarcode.includes(q)
-                : getBarcode === q;
-
-            return (
-                getId.includes(q) ||
-                (numQuery && idNum === numQuery) ||
-                barcodeMatch
-            );
+            return getBarcode.includes(q);
         }
-
-        return (
-            getId.includes(q) ||
-            getName.includes(q) ||
-            getBarcode.includes(q) ||
-            getTags.includes(q) ||
-            getSubCat.includes(q)
-        );
+        return getId.includes(q) || getName.includes(q) || getBarcode.includes(q) || getTags.includes(q) || getSubCat.includes(q);
     });
 
     matches.sort((a, b) => {
@@ -1494,7 +1260,7 @@ function doCheck() {
         <div style="background:${boardBg}; color:${isDiscoveryMode ? "#000" : "#fff"}; padding:15px; margin:10px 0 20px 0; display:flex; justify-content:space-between; align-items:center; box-shadow: 6px 6px 0px #eee;">
             <div class="mono">
                 <div style="font-size: 10px; opacity: 0.6; margin-bottom: 5px;">
-                    ${isPureNumber ? "ID_OR_BARCODE" : (isDiscoveryMode ? "CATEGORY_MATCHED" : "DATABASE_CHECK")}
+                    ${isPureNumber ? "BARCODE_MODE" : (isDiscoveryMode ? "CATEGORY_MATCHED" : "DATABASE_CHECK")}
                 </div>
                 <div style="font-size: 28px; font-weight: 900; letter-spacing: -1px;">MATCHED: ${matches.length}</div>
             </div>
@@ -1518,20 +1284,20 @@ function doCheck() {
                         <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap;">
                             ${isUsing ? '<span style="background:#000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">ACTIVE</span>' : ""}
                             ${isExpired ? '<span style="background:#ff0000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">EXPIRED</span>' : ""}
-                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${htmlEscape(i.subCat || "")}</span>
-                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
-                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${htmlEscape(tag.trim())}</span>`).join(" ") : ""}
+                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${i.subCat || ""}</span>
+                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${i.id || ""}</span>
+                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${tag.trim()}</span>`).join(" ") : ""}
                         </div>
                         <div class="mono" style="font-size: 15px; font-weight: 800; color: ${isExpired ? "#ff0000" : "#000"}; opacity: ${isUsing ? "1" : "0.8"};">
-                            ${isExpired ? "⚠️ " : ""}${htmlEscape(i.name)}
+                            ${isExpired ? "⚠️ " : ""}${i.name}
                         </div>
                         <div class="mono" style="font-size: 10px; color: ${expColor}; margin-top: 4px; font-weight: ${isExpired ? "900" : "normal"};">
-                            EXP:${htmlEscape(finalExp)} ${isExpired ? "‼️" : ""}
+                            EXP:${finalExp} ${isExpired ? "‼️" : ""}
                         </div>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center; padding-top: 10px;">
-                        <button type="button" onclick="editItem('${safeInlineId(i.id)}')" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
-                        ${!isUsing ? `<button type="button" onclick="useItem('${safeInlineId(i.id)}'); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
+                        <button type="button" onclick="editItem('${i.id}')" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
+                        ${!isUsing ? `<button type="button" onclick="useItem('${i.id}'); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
                     </div>
                 </div>`;
             }).join("")}
@@ -1585,14 +1351,14 @@ function getRecommended() {
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <div>
-                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${htmlEscape(i.subCat || "")}</span>
-                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
-                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${htmlEscape(i.name)}</span>
+                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${i.subCat || ""}</span>
+                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${i.id || ""}</span>
+                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${i.name}</span>
                     <div class="mono" style="font-size: 10px; color: ${isAutoExp ? "#ff9800" : "#aaa"}; margin-top: 6px; font-weight: bold;">
-                        &gt; EXP:${htmlEscape(finalExp)} ${isAutoExp ? "⁉️" : ""}
+                        &gt; EXP:${finalExp} ${isAutoExp ? "⁉️" : ""}
                     </div>
                 </div>
-                <button type="button" onclick="quickUse('${safeInlineId(i.id)}')" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
+                <button type="button" onclick="quickUse('${i.id}')" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
             </div>
         </div>`;
     }).join("") : `<div class="mono" style="padding:30px; text-align:center; color:#aaa; border:1px dashed #aaa;">[ DATABASE_QUERY_EMPTY ]</div>`;
@@ -1634,7 +1400,7 @@ function renderVault() {
         return acc;
     }, {});
 
-    const today = localToday();
+    const today = new Date().toISOString().split("T")[0];
 
     let usingSection = "";
     if (usingItems.length > 0) {
@@ -1650,23 +1416,23 @@ function renderVault() {
                         return `
                         <div class="item-line" style="flex-direction: column; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(0,0,0,0.1); background: ${isExpired ? "rgba(255,0,0,0.05)" : "rgba(255, 247, 5, 0.11)"};">
                             <div style="width: 100%; display: flex; align-items: flex-start; line-height: 1;">
-                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${htmlEscape(i.subCat || "")}</span>
-                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
+                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
+                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
                                 <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; letter-spacing: -0.5px; color: ${isExpired ? "#ff0000" : "#000"};">
-                                    ${isExpired ? "⚠️ " : ""}${htmlEscape(i.name)}
+                                    ${isExpired ? "⚠️ " : ""}${i.name}
                                 </span>
                             </div>
                             <div style="width: 100%; display: flex; justify-content: space-between; align-items: center; margin-top: -15px;">
                                 <div class="mono" style="font-size: 10px;">
                                     <div style="margin-top: 6px;">
                                         <span style="color: #999;">⏭︎⏭︎</span>
-                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${htmlEscape(finalExp)}</span>
-                                        <span style="color:#666; font-size: 10px; font-weight: bold;">(<span style="font-size: 16px; color: #ff0000; font-weight: 900;">${htmlEscape(days)}</span>days)</span>
+                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${finalExp}</span>
+                                        <span style="color:#666; font-size: 10px; font-weight: bold;">(<span style="font-size: 16px; color: #ff0000; font-weight: 900;">${days}</span>days)</span>
                                     </div>
                                 </div>
                                 <div style="display: flex; gap: 8px;">
-                                    <button type="button" onclick="editItem('${safeInlineId(i.id)}')" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
-                                    <button type="button" onclick="finishItem('${safeInlineId(i.id)}')" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
+                                    <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
+                                    <button type="button" onclick="finishItem('${i.id}')" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
                                 </div>
                             </div>
                         </div>`;
@@ -1683,7 +1449,7 @@ function renderVault() {
             <div style="margin-top: 25px;">
                 ${Object.keys(grouped).map(cat => `
                     <div class="shelf-container" style="border-color: #ddd;">
-                        <div class="shelf-label" style="background: #888;">${htmlEscape(cat.toUpperCase())}</div>
+                        <div class="shelf-label" style="background: #888;">${cat.toUpperCase()}</div>
                         <div style="padding-top: 5px;">
                             ${grouped[cat].map(i => {
                                 const hasExplicitExp = Boolean(i.expiry && String(i.expiry).trim() !== "");
@@ -1695,19 +1461,19 @@ function renderVault() {
                                 return `
                                 <div class="item-line" style="flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 0; border-bottom: 1px solid #eee; ${expiredStyle}">
                                     <div style="width: 100%; display: flex; align-items: flex-start;">
-                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${htmlEscape(i.subCat || "")}</span>
-                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${htmlEscape(i.id || "")}</span>
+                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
+                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
                                         <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; color: ${isExpired ? "#999" : "#000"};">
-                                            ${htmlEscape(i.name)}
+                                            ${i.name}
                                         </span>
                                     </div>
                                     <div style="width: 100%; display: flex; justify-content: space-between; align-items: flex-end; margin-top: -10px;">
                                         <div class="mono" style="font-size: 10px; color: ${isExpired ? "#ccc" : (isAutoExp ? "#ff9800" : "#ccc")};">
-                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${htmlEscape(finalExp)} ${isAutoExp ? "(*)" : ""}
+                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${finalExp} ${isAutoExp ? "(*)" : ""}
                                         </div>
                                         <div style="display: flex; gap: 8px;">
-                                            <button type="button" onclick="editItem('${safeInlineId(i.id)}')" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
-                                            <button type="button" onclick="useItem('${safeInlineId(i.id)}')" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
+                                            <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
+                                            <button type="button" onclick="useItem('${i.id}')" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
                                         </div>
                                     </div>
                                 </div>`;
@@ -1746,7 +1512,7 @@ function renderArchiveLog() {
                 const rawDate = (i.finishDate || "00000000").replace(/-/g, "");
                 return `
                 <div style="margin-bottom: 2px; display: flex; align-items: baseline; letter-spacing: -0.5px;">
-                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${htmlEscape(rawDate)}</span>
+                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${rawDate}</span>
                     <span style="
                         color: #009900;
                         font-size: 11px;
@@ -1754,7 +1520,7 @@ function renderArchiveLog() {
                         flex-grow: 1;
                         text-transform: uppercase;
                     ">
-                        ${htmlEscape(i.name)}
+                        ${i.name}
                     </span>
                     <span style="color: #002200; font-size: 9px;">[X]</span>
                 </div>`;
@@ -1769,7 +1535,9 @@ function renderArchiveLog() {
 function clearArchive() {
     const archiveCount = db.filter(i => i.status === "已用完").length;
     if (archiveCount === 0 || !confirm(`CRITICAL: PURGE ${archiveCount} RECORDS?`)) return;
-    alert("為避免永久刪除歷史紀錄，雲端版已停用批次清空。請逐筆刪除。");
+    db = db.filter(i => i.status !== "已用完");
+    save();
+    refresh();
 }
 
 /* --- 匯出與匯入 --- */
@@ -1805,23 +1573,34 @@ function exportDataToFile() {
 function importDataFromFile(event) {
     const file = event.target.files[0];
     if (!file) return;
+
     const reader = new FileReader();
-    reader.onload = e => {
+    reader.onload = function (e) {
         try {
             const json = JSON.parse(e.target.result);
-            const imported = Array.isArray(json) ? json : json.db;
-            if (!Array.isArray(imported) || imported.some(x => !x || typeof x !== 'object' || !x.id || !x.name)) throw Error('INVALID_FORMAT');
-            const ids = imported.map(x => String(x.id));
-            if (new Set(ids).size !== ids.length) throw Error('DUPLICATE_IDS');
-            const currentIds = new Set(db.map(x => String(x.id)));
-            const overlap = ids.filter(id => currentIds.has(id)).length;
-            alert(`BACKUP PREVIEW ONLY\n檔案：${imported.length} 筆\n與目前資料相同 ID：${overlap} 筆\n\n為保護雙向同步，未修改本機或雲端資料。請保留備份並逐筆比對後再匯入。`);
+            const importedDb = json.db || (Array.isArray(json) ? json : null);
+
+            if (!importedDb) {
+                throw new Error("INVALID_FORMAT");
+            }
+
+            if (confirm(`DETECTED: ${importedDb.length} RECORDS. OVERWRITE CURRENT DATABASE?`)) {
+                db = importedDb;
+                if (json.cfg) {
+                    cfg = json.cfg;
+                }
+                save();
+                refresh();
+                alert("PROTOCOL_RESTORE_SUCCESS");
+                location.reload();
+            }
         } catch (err) {
-            alert('INVALID BACKUP: ' + err.message);
+            alert("CRITICAL_ERROR: FILE_CORRUPTED_OR_INVALID");
+            console.error(err);
         }
     };
     reader.readAsText(file);
-    event.target.value = '';
+    event.target.value = "";
 }
 
 window.onload = () => {
