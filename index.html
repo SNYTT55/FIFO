@@ -3,12 +3,11 @@
 <head>
     <link rel="apple-touch-icon" href="icon.png">
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
     <meta name="format-detection" content="telephone=no">
     <meta name="format-detection" content="date=no">
     <meta name="format-detection" content="address=no">
     <meta name="format-detection" content="email=no">
-    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
     <title>🗂️</title>
     <style>
         /* --- 1. 核心系統規範與重置 --- */
@@ -504,6 +503,10 @@
     </style>
 </head>
 <body>
+<div class="mono" style="padding:8px 12px;border-bottom:1px solid #ddd;font-size:11px;display:flex;align-items:center;gap:8px;">
+    <span id="sync-status" role="status" style="flex:1;overflow-wrap:anywhere;">CONNECTING...</span>
+    <button type="button" onclick="loadFromCloud(true)" style="font:inherit;flex-shrink:0;">重新整理</button>
+</div>
 
 <div id="page-search" class="page active">
     <div class="page-header">
@@ -550,7 +553,12 @@
         <div style="display: flex; gap: 15px; margin-top: 10px;">
             <button type="button" onclick="exportDataToFile()" class="btn-system-action">[EXPORT_DATABASE]</button>
             <label for="import-file" class="btn-system-action" style="cursor: pointer; text-align: center;">[IMPORT_PROTOCOL]</label>
-            <input type="file" id="import-file" style="display: none;" onchange="importDataFromFile(event)">
+            <input type="file" accept=".json,application/json" id="import-file" style="display: none;" onchange="importDataFromFile(event)">
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" onclick="setWriteKey()" class="btn-system-action">[寫入金鑰]</button>
+            <button type="button" onclick="exportPending()" class="btn-system-action">[下載未確認異動]</button>
+            <button type="button" onclick="clearPending()" class="btn-system-action">[核對後清除提醒]</button>
         </div>
     </div>
 
@@ -585,7 +593,7 @@
     <div style="padding-top: 20px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
             <div class="mono" style="font-size: 13px;">&gt; ARCHIVE_LOG</div>
-            <button type="button" class="btn-danger" onclick="clearArchive()" style="padding: 4px 12px; font-size: 10px;">PURGE_SYSTEM</button>
+            <span class="mono" style="font-size:10px;color:#777;">歷史紀錄由 archive 管理</span>
         </div>
         <div id="archive-list"></div>
     </div>
@@ -672,9 +680,9 @@ function cleanDateStr(dateStr) {
 
 function getFallbackExpiry(item, fallbackWhenMissing = "--") {
     if (item.expiry && String(item.expiry).trim() !== "") {
-        return String(item.expiry).trim();
+        return validDate(String(item.expiry).trim())?String(item.expiry).trim():fallbackWhenMissing;
     }
-    if (item.buyDate && String(item.buyDate).includes("-")) {
+    if (item.buyDate && validDate(item.buyDate)) {
         const parts = String(item.buyDate).split("-");
         const year = parseInt(parts[0], 10);
         const month = parseInt(parts[1], 10);
@@ -691,21 +699,7 @@ function getFallbackExpiry(item, fallbackWhenMissing = "--") {
 }
 
 function generateNextId() {
-    if (!db || db.length === 0) return "R-001";
-
-    let maxNum = 0;
-    db.forEach(item => {
-        const idStr = String(item.id || "").trim();
-        if (idStr.startsWith("R-")) {
-            const num = parseInt(idStr.replace(/^R-/, ""), 10);
-            if (!isNaN(num) && num > maxNum) {
-                maxNum = num;
-            }
-        }
-    });
-
-    const nextNum = maxNum + 1;
-    return "R-" + String(nextNum).padStart(3, "0");
+    return "tmp-" + crypto.randomUUID();
 }
 
 function toggleScanner() {
@@ -713,76 +707,175 @@ function toggleScanner() {
 }
 
 /* --- 雲端與本地儲存 --- */
-function loadFromCloud() {
-    console.log("正在從 Google 試算表同步資料...");
-    fetch(`${API_URL}?action=load`)
-        .then(res => res.json())
-        .then(data => {
-            if (data.db && Array.isArray(data.db)) {
-                db = data.db.map(item => ({
-                    ...item,
-                    expiry: cleanDateStr(item.expiry),
-                    buyDate: cleanDateStr(item.buyDate),
-                    openDate: cleanDateStr(item.openDate),
-                    finishDate: cleanDateStr(item.finishDate)
-                }));
-            }
-            if (data.cfg) {
-                cfg.cats = data.cfg.cats || "";
-                cfg.subCats = (data.cfg.subCats && typeof data.cfg.subCats === "object") ? data.cfg.subCats : {};
-            }
-            refresh();
-            console.log("同步完成！");
-        })
-        .catch(err => {
-            console.error("雲端載入失敗，改用本地暫存", err);
-            const localDb = localStorage.getItem("retail_db");
-            const localCfg = localStorage.getItem("retail_cfg");
-            if (localDb) {
-                try { db = JSON.parse(localDb); } catch (_) {}
-            }
-            if (localCfg) {
-                try {
-                    const parsedCfg = JSON.parse(localCfg);
-                    cfg.cats = parsedCfg.cats || "";
-                    cfg.subCats = (parsedCfg.subCats && typeof parsedCfg.subCats === "object") ? parsedCfg.subCats : {};
-                } catch (_) {}
-            }
-            refresh();
-        });
+const PROTOCOL = 3, CACHE = "retail_v3_snapshot", PENDING = "retail_v3_pending";
+const FIELDS = ["name","category","expiry","tags","單價","status","barcode","buyDate","subCat","openDate","finishDate","sub_categor"];
+let baseline = null, busy = false, writable = false, pending = null;
+let writeKey = "";
+try { writeKey = sessionStorage.getItem("retail_v3_key") || ""; pending = JSON.parse(localStorage.getItem(PENDING) || "null"); } catch (_) {}
+const clone = x => JSON.parse(JSON.stringify(x));
+const stable = x => JSON.stringify(x, (_,v) => v && typeof v==="object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
+function esc(v) { return String(v ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function arg(v) { return esc(JSON.stringify(String(v ?? ""))); }
+function todayLocal() { const d = new Date(); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); }
+function validDate(s) { if (!s) return true; if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false; const d=new Date(s+"T00:00:00Z"); return !isNaN(+d) && d.toISOString().slice(0,10)===s; }
+function statusLine(msg) { document.getElementById("sync-status").textContent=msg; }
+function setWriteKey() {
+    const k=prompt("如需在網頁編輯，請輸入 GAS setupRetailVault 產生的私人寫入金鑰。留空可保持唯讀。",writeKey);
+    if(k===null)return false;
+    writeKey=k.trim();
+    try{if(writeKey)sessionStorage.setItem("retail_v3_key",writeKey);else sessionStorage.removeItem("retail_v3_key");}catch(_){}
+    return Boolean(writeKey);
 }
+function guardWrite() {
+    if(busy){alert("同步進行中，請稍候。");return false;}
+    if(pending){alert("上次異動未確認。請在 SYSTEM 下載未確認異動並重新整理核對試算表，避免重複寫入。");return false;}
+    if(!writable||!baseline){alert("目前僅供查閱，請重新整理並確認資料狀態。");return false;}
+    return Boolean(writeKey)||setWriteKey();
+}
+function normItem(i, archived=false) {
+    const x={...i};
+    FIELDS.concat("id").forEach(k=>{x[k]=String(x[k]??"");});
+    x.id=x.id.trim();
+    if(archived || /^(已用完|用完|已完|finish|finished)$/i.test(x.status.trim())) x.status="已用完";
+    ["expiry","buyDate","openDate","finishDate"].forEach(k=>x[k]=cleanDateStr(x[k]));
+    return x;
+}
+function normCfg(c) {
+    const sub=Object.create(null);
+    if(c && c.subCats && typeof c.subCats==="object" && !Array.isArray(c.subCats)) Object.keys(c.subCats).forEach(k=>{if(!["__proto__","prototype","constructor"].includes(k)&&typeof c.subCats[k]==="string")sub[k]=c.subCats[k];});
+    return {cats:String(c?.cats??""),subCats:sub};
+}
+function validSnapshot(x) {
+    return x && x.status==="SUCCESS" && x.protocol===PROTOCOL && Array.isArray(x.db) && Array.isArray(x.archive) &&
+      Array.isArray(x.records) && x.records.length===x.db.length+x.archive.length && x.records.every(r=>r && r.item && typeof r.version==="string" && ["db","archive"].includes(r.sheet)) &&
+      x.cfg && typeof x.cfg.cats==="string" && x.cfg.subCats && typeof x.cfg.subCats==="object" && typeof x.cfgVersion==="string" && Array.isArray(x.warnings);
+}
+function applySnapshot(x,online) {
+    if(!validSnapshot(x))throw Error("GAS 版本或資料格式不符");
+    db=x.records.map(r=>normItem(r.item,r.sheet==="archive"));
+    cfg=normCfg(x.cfg);
+    baseline={rows:x.records.map(r=>({item:normItem(r.item,r.sheet==="archive"),version:r.version,sheet:r.sheet})),cfg:clone(cfg),cfgVersion:x.cfgVersion};
+    writable=online && !x.warnings.length && new Set(db.map(i=>i.id)).size===db.length && db.every(i=>i.id);
+    if(online)try{localStorage.setItem(CACHE,JSON.stringify(x));}catch(_){}
+    refresh();
+    const warning=x.warnings.join("；");
+    statusLine((online?"SYNCED · 試算表":"OFFLINE · 僅查閱快取")+(warning?" · "+warning+"（網頁暫停寫入）":(!writable?" · 唯讀":""))+(pending?" · 有未確認異動":""));
+}
+async function requestJSON(url,options={}) {
+    const c=new AbortController();const timer=setTimeout(()=>c.abort(),25000);
+    try{
+        const r=await fetch(url,{...options,cache:"no-store",redirect:"follow",signal:c.signal});
+        if(!r.ok)throw Error("HTTP "+r.status);
+        return await r.json();
+    }finally{clearTimeout(timer);}
+}
+async function loadFromCloud(manual=false) {
+    if(busy)return;
+    if(manual && document.getElementById("entry-overlay").style.display==="block" && !confirm("重新整理將關閉尚未送出的表單，是否繼續？"))return;
+    if(manual)closeEntry();
+    busy=true;writable=false;statusLine("CONNECTING...");
+    try{
+        const x=await requestJSON(API_URL+"?action=load&_="+Date.now());
+        if(!validSnapshot(x))throw Error(x?.message||"GAS 版本不符");
+        applySnapshot(x,true);
 
-function save() {
-    localStorage.setItem("retail_db", JSON.stringify(db));
-    localStorage.setItem("retail_cfg", JSON.stringify(cfg));
-
-    fetch(API_URL, {
-        method: "POST",
-        mode: "no-cors",
-        headers: {
-            "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-            action: "save",
-            db: db,
-            cfg: cfg
-        })
-    })
-        .then(() => {
-            console.log("已同步至 Google 試算表");
-        })
-        .catch(err => {
-            console.error("同步雲端失敗", err);
-        });
+    }catch(e){
+        writable=false;
+        try{
+            const cached=JSON.parse(localStorage.getItem(CACHE)||"null");
+            if(validSnapshot(cached))applySnapshot(cached,false);
+            else {
+                const old=JSON.parse(localStorage.getItem("retail_db")||"[]");
+                if(Array.isArray(old))db=old.filter(i=>i&&typeof i==="object").map(i=>normItem(i));
+                cfg=normCfg(JSON.parse(localStorage.getItem("retail_cfg")||"{}"));
+                baseline=null;refresh();
+            }
+        }catch(_){}
+        statusLine("OFFLINE · 僅查閱 · "+String(e.message||e)+(pending?" · 有未確認異動":""));
+    }finally{busy=false;}
+}
+function buildChanges() {
+    const previous=new Map(baseline.rows.map(r=>[r.item.id,r]));
+    const after=new Map(db.map(i=>[i.id,i]));
+    if(after.size!==db.length)throw Error("重複 ID，取消儲存");
+    const ops=[];
+    for(const item of db){
+        const old=previous.get(item.id);
+        const patch={};
+        for(const k of FIELDS){
+            const v=String(item[k]??"");
+            if(!old ? v!=="" : v!==String(old.item[k]??""))patch[k]=v;
+        }
+        if(!old)ops.push({type:"add",id:item.id,base:null,patch});
+        else if(Object.keys(patch).length){
+            if(old.sheet==="archive")throw Error("歷史資料不允許網頁修改");
+            ops.push({type:"update",id:item.id,base:old.version,patch});
+        }
+    }
+    for(const [id,old] of previous)if(!after.has(id)){
+        if(old.sheet==="archive")throw Error("歷史資料不允許網頁刪除");
+        ops.push({type:"delete",id,base:old.version});
+    }
+    const packet={action:"sync",protocol:PROTOCOL,ops};
+    if(stable(cfg)!==stable(baseline.cfg)){packet.cfgChange=clone(cfg);packet.cfgBase=baseline.cfgVersion;}
+    return packet;
+}
+function restoreBaseline() {
+    if(!baseline)return;
+    db=baseline.rows.map(r=>clone(r.item));cfg=normCfg(baseline.cfg);refresh();
+}
+async function save() {
+    if(busy||!writable||!baseline||!writeKey||pending){restoreBaseline();return;}
+    let packet;
+    try{
+        packet=buildChanges();
+        if(!packet.ops.length&&!packet.cfgChange)return;
+        if(packet.ops.length>100)throw Error("每次最多 100 筆異動");
+        pending={packet,createdAt:new Date().toISOString()};
+        // Persist intent before dispatch. Never store the write key in a draft.
+        localStorage.setItem(PENDING,JSON.stringify(pending));
+    }catch(e){pending=null;restoreBaseline();alert("未送出："+e.message);return;}
+    busy=true;statusLine("SAVING · 等待試算表確認");
+    try{
+        const res=await requestJSON(API_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({...packet,key:writeKey})});
+        if(res.status==="SUCCESS"&&res.protocol===PROTOCOL&&validSnapshot(res.snapshot)){
+            pending=null;try{localStorage.removeItem(PENDING);}catch(_){}
+            applySnapshot(res.snapshot,true);
+        }else if(res.status==="CONFLICT"||res.status==="ERROR"){
+            // Rejected before execution. Keep the intent as an exportable backup, do not retry automatically.
+            if(res.message?.startsWith("AUTH")){writeKey="";try{sessionStorage.removeItem("retail_v3_key");}catch(_){}}
+            if(validSnapshot(res.snapshot))applySnapshot(res.snapshot,true);else restoreBaseline();
+            writable=false;statusLine("未寫入 · "+String(res.message||res.status)+" · 重新整理確認");
+            alert("未寫入："+String(res.message||res.status)+"。異動已留在本機備份，可下載後重新整理確認。");
+        }else throw Error(res.message||"無法確認儲存結果");
+    }catch(e){
+        writable=false;restoreBaseline();
+        statusLine("CHECK_REQUIRED · "+String(e.message||e)+" · 請核對試算表");
+        alert("尚未確認寫入結果，請核對試算表。系統不會自動重送；異動已留在本機。");
+    }finally{busy=false;}
+}
+function downloadJSON(data,name) {
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+    const a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function clearPending() {
+    if(busy||!pending)return;
+    if(!confirm("請先核對試算表並下載異動備份。確定清除本機提醒？不會重送或修改資料。"))return;
+    try{localStorage.removeItem(PENDING);pending=null;loadFromCloud(true);}catch(e){alert("無法清除本機備份："+e.message);}
+}
+function exportPending() {
+    if(!pending)return alert("目前沒有未確認異動。");
+    downloadJSON(pending,"RT_pending_"+todayLocal()+".json");
 }
 
 /* --- 辭典管理 --- */
 function renderDict() {
     const catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
+    if(activeCat && !catList.includes(activeCat))activeCat="";
     document.getElementById("dict-cat-list").innerHTML = catList.map(item => `
-        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" onclick="selectCatForSub('${item}')">
-            <span>${item}</span>
-            <span class="del-btn" onclick="event.stopPropagation(); delDict('cat', '${item}')">✘</span>
+        <div class="dict-row ${item === activeCat ? "active-cat-row" : ""}" onclick="selectCatForSub(${arg(item)})">
+            <span>${esc(item)}</span>
+            <span class="del-btn" onclick="event.stopPropagation(); delDict('cat', ${arg(item)})">✘</span>
         </div>
     `).join("");
 
@@ -809,8 +902,8 @@ function renderDict() {
 
     subListBox.innerHTML = subList.map(item => `
         <div class="dict-row">
-            <span>${item}</span>
-            <span class="del-btn" onclick="delDict('sub', '${item}')">✘</span>
+            <span>${esc(item)}</span>
+            <span class="del-btn" onclick="delDict('sub', ${arg(item)})">✘</span>
         </div>
     `).join("") || '<div style="padding:10px; color:#ccc; font-size:10px; text-align:center;">NO_SUB_DEFINED</div>';
 }
@@ -821,9 +914,10 @@ function selectCatForSub(catName) {
 }
 
 function addDict(type) {
+    if (!guardWrite()) return;
     if (type === "cat") {
         const val = document.getElementById("new-cat-input").value.trim();
-        if (!val) return;
+        if (!val || val.includes(",") || ["__proto__","constructor","prototype"].includes(val)) return alert("分類不可含逗號或保留字");
         let list = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
         if (!list.includes(val)) {
             list.push(val);
@@ -834,7 +928,7 @@ function addDict(type) {
         document.getElementById("new-cat-input").value = "";
     } else {
         const val = document.getElementById("new-sub-input").value.trim();
-        if (!val || !activeCat) return;
+        if (!val || !activeCat || val.includes(",")) return alert("子分類不可含逗號");
         if (!cfg.subCats || typeof cfg.subCats !== "object") cfg.subCats = {};
         let list = cfg.subCats[activeCat]
             ? cfg.subCats[activeCat].split(",").map(s => s.trim()).filter(Boolean)
@@ -850,6 +944,7 @@ function addDict(type) {
 }
 
 function delDict(type, val) {
+    if (!guardWrite()) return;
     if (type === "cat") {
         let catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
         cfg.cats = catList.filter(i => i !== val).join(",");
@@ -870,9 +965,10 @@ function delDict(type, val) {
 
     if (confirm(`刪除「${val}」辭典定義後，是否要將資料庫中現有標記為「${val}」的物品同步設為「未分類」？`)) {
         db.forEach(item => {
+            if (item.status === "已用完") return;
             if (type === "cat" && item.category === val) {
                 item.category = "未分類";
-            } else if (type === "sub" && item.subCat === val) {
+            } else if (type === "sub" && item.category === activeCat && item.subCat === val) {
                 item.subCat = "未分類";
             }
         });
@@ -901,7 +997,7 @@ function updateInSubOptions() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subEl.innerHTML = `<option value="未分類">▹</option>` +
-        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
 }
 
 function updatePickSub() {
@@ -929,7 +1025,7 @@ function updatePickSub() {
     const finalOptions = [...new Set([...dictSubs, ...dbSubs])].filter(s => s && s !== "未分類");
 
     subS.innerHTML = '<option value="">▹</option>' +
-        finalOptions.sort().map(s => `<option value="${s}">${s}</option>`).join("");
+        finalOptions.sort().map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
 
     getRecommended();
 }
@@ -951,60 +1047,38 @@ function tab(id, el) {
     refresh();
 }
 
+function categoryOptions() {
+    return [...new Set([...(cfg.cats||"").split(",").map(c=>c.trim()).filter(Boolean),...db.filter(i=>i.status!=="已用完").map(i=>i.category).filter(Boolean),"未分類"])];
+}
 function refresh() {
-    let needsSave = false;
-    db.forEach(item => {
-        const match = String(item.name || "").match(/\((\d)\/(\d{2,})\)/);
-        if (match) {
-            const current = match[1];
-            const total = match[2];
-            item.name = item.name.replace(`(${current}/${total})`, `(0${current}/${total})`);
-            needsSave = true;
-        }
-    });
-
-    if (needsSave) {
-        console.log("SYSTEM: OLD_DATA_UPGRADED_TO_NEW_FORMAT");
-        save();
-    }
-
-    if (typeof cfg.subCats === "string") {
-        console.log("偵測到舊版子分類格式，正在啟動自動遷移...");
-        cfg.subCats = {};
-        db.forEach(item => {
-            if (item.category && item.subCat) {
-                if (!cfg.subCats[item.category]) cfg.subCats[item.category] = "";
-                let currentList = cfg.subCats[item.category].split(",").map(s => s.trim()).filter(Boolean);
-                if (!currentList.includes(item.subCat)) {
-                    currentList.push(item.subCat);
-                    cfg.subCats[item.category] = currentList.join(",");
-                }
-            }
-        });
-        save();
-    }
-
     const inCat = document.getElementById("in-cat");
-    if (inCat) {
-        inCat.innerHTML = '<option value="">┈1161</option>' +
-            (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+    if (inCat && document.getElementById("entry-overlay").style.display !== "block") {
+        inCat.innerHTML = '<option value="">┈</option>' +
+            categoryOptions()
+                .map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
     }
 
     const pickCat = document.getElementById("pick-cat");
+    const previousPickCat = pickCat?.value || "";
+    const previousPickSub = document.getElementById("pick-sub")?.value || "";
     if (pickCat) {
         pickCat.innerHTML = '<option value=""> ▼ CATEGORY ▼</option>' +
-            (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+            categoryOptions()
+                .map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
     }
 
+    if(pickCat)pickCat.value=previousPickCat;
     updatePickSub();
+    if(previousPickSub)document.getElementById("pick-sub").value=previousPickSub;
+    getRecommended();
     renderVault();
     renderDict();
+    doCheck();
 }
 
 /* --- 新增、編輯、刪除、使用、完成 --- */
 function openEntry() {
+    if (!guardWrite()) return;
     const overlay = document.getElementById("entry-overlay");
     if (overlay) overlay.style.display = "block";
 
@@ -1017,8 +1091,8 @@ function openEntry() {
     const inCat = document.getElementById("in-cat");
     if (inCat) {
         inCat.innerHTML = '<option value="">   ▼</option>' +
-            (cfg.cats || "").split(",").map(c => c.trim()).filter(Boolean)
-                .map(c => `<option value="${c}">${c}</option>`).join("");
+            categoryOptions()
+                .map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
         inCat.selectedIndex = 0;
         updateInSubOptions();
     }
@@ -1028,6 +1102,7 @@ function openEntry() {
     const m = String(today.getMonth() + 1).padStart(2, "0");
     const d = String(today.getDate()).padStart(2, "0");
     document.getElementById("in-buy").value = `${y}${m}${d}`;
+    document.getElementById("in-status").value = "庫存";
     document.getElementById("in-qty").value = 1;
     document.getElementById("in-qty").disabled = false;
 
@@ -1045,39 +1120,33 @@ function closeEntry() {
 }
 
 function saveEntry() {
+    if (!guardWrite()) return;
     const eid = document.getElementById("edit-id").value;
     const cat = document.getElementById("in-cat").value;
     if (!cat) return alert("請先選擇大分類項目");
 
-    const qty = parseInt(document.getElementById("in-qty").value, 10) || 1;
+    const qty = Number(document.getElementById("in-qty").value);
+    if(!Number.isInteger(qty)||qty<1||qty>100)return alert("數量須為 1–100 的整數");
     const baseName = document.getElementById("in-name").value.trim();
     if (!baseName) return alert("MISSING_NAME");
 
     const toStandardDate = (val) => {
-        const clean = String(val || "").replace(/\D/g, "");
-        if (clean.length === 8) {
+        const input=String(val||"").trim();
+        const clean = input.replace(/-/g, "");
+        if (/^\d{8}$/.test(clean) && (/^\d{8}$/.test(input)||/^\d{4}-\d{2}-\d{2}$/.test(input))) {
             return `${clean.substring(0, 4)}-${clean.substring(4, 6)}-${clean.substring(6, 8)}`;
         }
         return String(val || "").trim();
     };
 
     const checkExp = toStandardDate(document.getElementById("in-exp").value);
-    if (checkExp !== "" && checkExp.includes("-")) {
-        const parts = checkExp.split("-");
-        const d = new Date(checkExp);
-        const inputMonth = parts[1];
-        const actualMonth = String(d.getMonth() + 1).padStart(2, "0");
-        if (isNaN(d.getTime()) || inputMonth !== actualMonth) {
-            alert("CRITICAL_ERROR: 日期格式無效，請確認 YYYYMMDD 是否正確");
-            return;
-        }
-    }
-
+    const checkBuy=toStandardDate(document.getElementById("in-buy").value);
+    if(!validDate(checkExp)||!validDate(checkBuy))return alert("日期格式無效，請確認 YYYYMMDD");
     const data = {
         category: cat,
         subCat: document.getElementById("in-sub").value || "未分類",
         tags: document.getElementById("in-tag").value.trim(),
-        buyDate: toStandardDate(document.getElementById("in-buy").value),
+        buyDate: checkBuy,
         expiry: checkExp,
         barcode: document.getElementById("in-bar").value.trim(),
         status: document.getElementById("in-status").value
@@ -1085,10 +1154,11 @@ function saveEntry() {
 
     if (eid) {
         const idx = db.findIndex(x => String(x.id) === String(eid));
-        if (idx !== -1) {
-            db[idx] = { ...db[idx], ...data, name: baseName };
-        }
+        if (idx === -1) return alert("找不到此品項，請重新整理");
+        if(data.status==="使用中" && db[idx].status!=="使用中")data.openDate=todayLocal();
+        db[idx] = { ...db[idx], ...data, name: baseName };
     } else {
+        if(data.status==="使用中")data.openDate=todayLocal();
         for (let i = 0; i < qty; i++) {
             const currentNum = String(i + 1).padStart(qty >= 10 ? 2 : 1, "0");
             const newName = qty > 1 ? `${baseName} (${currentNum}/${qty})` : baseName;
@@ -1107,8 +1177,9 @@ function saveEntry() {
 }
 
 function editItem(id) {
+    if (!guardWrite()) return;
     const item = db.find(x => String(x.id) === String(id));
-    if (!item) return;
+    if (!item || item.status==="已用完") return;
 
     openEntry();
 
@@ -1133,6 +1204,7 @@ function editItem(id) {
 }
 
 function deleteItem(id) {
+    if (!guardWrite()) return;
     const targetId = id || document.getElementById("edit-id").value;
     if (!targetId) {
         console.error("PROTOCOL_ERROR: NO_ID_DETECTED");
@@ -1148,11 +1220,12 @@ function deleteItem(id) {
 }
 
 function finishItem(id) {
+    if (!guardWrite()) return;
     if (confirm("MARK AS FINISHED?")) {
         const item = db.find(x => String(x.id) === String(id));
         if (item) {
             item.status = "已用完";
-            item.finishDate = new Date().toISOString().split("T")[0];
+            item.finishDate = todayLocal();
             save();
             refresh();
         }
@@ -1160,11 +1233,12 @@ function finishItem(id) {
 }
 
 function useItem(id) {
+    if (!guardWrite()) return;
     const item = db.find(x => String(x.id) === String(id));
-    if (!item) return;
+    if (!item || item.status!=="庫存") return;
 
     item.status = "使用中";
-    item.openDate = new Date().toISOString().split("T")[0];
+    item.openDate = todayLocal();
     save();
     refresh();
 
@@ -1214,7 +1288,7 @@ function doCheck() {
         return;
     }
 
-    const today = new Date().toISOString().split("T")[0];
+    const today = todayLocal();
     const activeItems = db.filter(i => i && i.status !== "已用完").sort((a, b) => {
         return (b.status === "使用中" ? 1 : 0) - (a.status === "使用中" ? 1 : 0);
     });
@@ -1284,20 +1358,20 @@ function doCheck() {
                         <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap;">
                             ${isUsing ? '<span style="background:#000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">ACTIVE</span>' : ""}
                             ${isExpired ? '<span style="background:#ff0000; color:#fff; font-size:8px; padding:1px 4px; font-weight:900;">EXPIRED</span>' : ""}
-                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${i.subCat || ""}</span>
-                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${i.id || ""}</span>
-                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${tag.trim()}</span>`).join(" ") : ""}
+                            <span class="mono" style="font-size: 9px; border: 1px solid #ccc; color: #888; padding: 0 3px;">${esc(i.subCat || "")}</span>
+                            <span class="mono" style="font-size: 9px; border: 1px solid #000; background: #ffeb3b; color: #000; padding: 0 3px; font-weight: bold;">${esc(i.id || "")}</span>
+                            ${i.tags ? i.tags.split(",").map(tag => `<span class="mono" style="font-size: 9px; color: #000; font-weight:900;">#${esc(tag.trim())}</span>`).join(" ") : ""}
                         </div>
                         <div class="mono" style="font-size: 15px; font-weight: 800; color: ${isExpired ? "#ff0000" : "#000"}; opacity: ${isUsing ? "1" : "0.8"};">
-                            ${isExpired ? "⚠️ " : ""}${i.name}
+                            ${isExpired ? "⚠️ " : ""}${esc(i.name)}
                         </div>
                         <div class="mono" style="font-size: 10px; color: ${expColor}; margin-top: 4px; font-weight: ${isExpired ? "900" : "normal"};">
-                            EXP:${finalExp} ${isExpired ? "‼️" : ""}
+                            EXP:${esc(finalExp)} ${isExpired ? "‼️" : ""}
                         </div>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center; padding-top: 10px;">
-                        <button type="button" onclick="editItem('${i.id}')" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
-                        ${!isUsing ? `<button type="button" onclick="useItem('${i.id}'); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
+                        <button type="button" onclick="editItem(${arg(i.id)})" style="border: none; background: transparent; cursor: pointer; font-size: 18px;">⏮︎</button>
+                        ${!isUsing ? `<button type="button" onclick="useItem(${arg(i.id)}); doCheck();" style="height: 32px; min-width: 45px; border: none; background: #000; color: #fff; font-size: 18px; font-weight: 900;">⏭︎</button>` : ""}
                     </div>
                 </div>`;
             }).join("")}
@@ -1351,14 +1425,14 @@ function getRecommended() {
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <div>
-                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${i.subCat || ""}</span>
-                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${i.id || ""}</span>
-                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${i.name}</span>
+                    <span class="mono" style="font-size: 10px; border: 1px solid #ccc; padding: 1px 4px; color: #666; background: #f4f4f4;">${esc(i.subCat || "")}</span>
+                    <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 4px; background: #ffeb3b; color: #000; margin-left: 4px; font-weight: bold;">${esc(i.id || "")}</span>
+                    <span class="mono" style="font-size: 15px; font-weight:900; margin-left: 8px;">${esc(i.name)}</span>
                     <div class="mono" style="font-size: 10px; color: ${isAutoExp ? "#ff9800" : "#aaa"}; margin-top: 6px; font-weight: bold;">
-                        &gt; EXP:${finalExp} ${isAutoExp ? "⁉️" : ""}
+                        &gt; EXP:${esc(finalExp)} ${isAutoExp ? "⁉️" : ""}
                     </div>
                 </div>
-                <button type="button" onclick="quickUse('${i.id}')" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
+                <button type="button" onclick="quickUse(${arg(i.id)})" class="btn-on-action" style="color: #ff0000 !important; border:none; padding: 8px 16px; font-weight:900; cursor:pointer;">✔</button>
             </div>
         </div>`;
     }).join("") : `<div class="mono" style="padding:30px; text-align:center; color:#aaa; border:1px dashed #aaa;">[ DATABASE_QUERY_EMPTY ]</div>`;
@@ -1398,9 +1472,9 @@ function renderVault() {
         if (!acc[key]) acc[key] = [];
         acc[key].push(item);
         return acc;
-    }, {});
+    }, Object.create(null));
 
-    const today = new Date().toISOString().split("T")[0];
+    const today = todayLocal();
 
     let usingSection = "";
     if (usingItems.length > 0) {
@@ -1409,30 +1483,30 @@ function renderVault() {
                 <div class="shelf-label" style="background: #000; color: #fffce7;">ACTIVE_USING_LOG</div>
                 <div style="padding-top: 10px;">
                     ${usingItems.map(i => {
-                        const days = i.openDate ? Math.floor((new Date() - new Date(i.openDate)) / (1000 * 60 * 60 * 24)) : 0;
+                        const days = i.openDate && validDate(i.openDate) ? Math.max(0,Math.round((Date.parse(today)-Date.parse(i.openDate))/86400000)) : "—";
                         const finalExp = getFallbackExpiry(i, "--");
                         const isExpired = finalExp !== "--" && finalExp < today;
 
                         return `
                         <div class="item-line" style="flex-direction: column; align-items: center; padding: 10px 0; border-bottom: 1px solid rgba(0,0,0,0.1); background: ${isExpired ? "rgba(255,0,0,0.05)" : "rgba(255, 247, 5, 0.11)"};">
                             <div style="width: 100%; display: flex; align-items: flex-start; line-height: 1;">
-                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
-                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
+                                <span class="mono" style="font-size:9px; border:1px solid #000; padding:1px 3px; background: #000; color: #fff; white-space:nowrap; margin-top:2px;">${esc(i.subCat || "")}</span>
+                                <span class="mono" style="font-size: 9px; border: 1px solid #000; padding: 1px 3px; background: #ffeb3b; color: #000; margin-left: 4px; margin-top: 2px; font-weight: bold;">${esc(i.id || "")}</span>
                                 <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; letter-spacing: -0.5px; color: ${isExpired ? "#ff0000" : "#000"};">
-                                    ${isExpired ? "⚠️ " : ""}${i.name}
+                                    ${isExpired ? "⚠️ " : ""}${esc(i.name)}
                                 </span>
                             </div>
                             <div style="width: 100%; display: flex; justify-content: space-between; align-items: center; margin-top: -15px;">
                                 <div class="mono" style="font-size: 10px;">
                                     <div style="margin-top: 6px;">
                                         <span style="color: #999;">⏭︎⏭︎</span>
-                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${finalExp}</span>
+                                        <span style="${isExpired ? "background:#ff0000; color:#fff; padding:0 4px;" : "color:#666;"}">${esc(finalExp)}</span>
                                         <span style="color:#666; font-size: 10px; font-weight: bold;">(<span style="font-size: 16px; color: #ff0000; font-weight: 900;">${days}</span>days)</span>
                                     </div>
                                 </div>
                                 <div style="display: flex; gap: 8px;">
-                                    <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
-                                    <button type="button" onclick="finishItem('${i.id}')" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
+                                    <button type="button" onclick="editItem(${arg(i.id)})" class="btn-text-link" style="border: none; font-size: 16px;">⏮︎</button>
+                                    <button type="button" onclick="finishItem(${arg(i.id)})" class="btn-off-action" style="border: none; font-size: 16px;">⏹︎</button>
                                 </div>
                             </div>
                         </div>`;
@@ -1449,7 +1523,7 @@ function renderVault() {
             <div style="margin-top: 25px;">
                 ${Object.keys(grouped).map(cat => `
                     <div class="shelf-container" style="border-color: #ddd;">
-                        <div class="shelf-label" style="background: #888;">${cat.toUpperCase()}</div>
+                        <div class="shelf-label" style="background: #888;">${esc(cat.toUpperCase())}</div>
                         <div style="padding-top: 5px;">
                             ${grouped[cat].map(i => {
                                 const hasExplicitExp = Boolean(i.expiry && String(i.expiry).trim() !== "");
@@ -1461,19 +1535,19 @@ function renderVault() {
                                 return `
                                 <div class="item-line" style="flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 0; border-bottom: 1px solid #eee; ${expiredStyle}">
                                     <div style="width: 100%; display: flex; align-items: flex-start;">
-                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${i.subCat || ""}</span>
-                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${i.id || ""}</span>
+                                        <span class="mono" style="font-size:9px; border:1px solid #888; padding:1px 4px; color:#888; white-space:nowrap; margin-top:2px;">${esc(i.subCat || "")}</span>
+                                        <span class="mono" style="font-size: 9px; border: 1px solid #888; padding: 1px 4px; background: #eee; color: #333; margin-left: 4px; margin-top: 2px; font-weight: bold;">${esc(i.id || "")}</span>
                                         <span class="mono" style="font-size:15px; margin-left:8px; font-weight:900; word-break: break-all; flex: 1; color: ${isExpired ? "#999" : "#000"};">
-                                            ${i.name}
+                                            ${esc(i.name)}
                                         </span>
                                     </div>
                                     <div style="width: 100%; display: flex; justify-content: space-between; align-items: flex-end; margin-top: -10px;">
                                         <div class="mono" style="font-size: 10px; color: ${isExpired ? "#ccc" : (isAutoExp ? "#ff9800" : "#ccc")};">
-                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${finalExp} ${isAutoExp ? "(*)" : ""}
+                                            <span style="opacity: 0.7; text-decoration: underline;">EXP</span> ${esc(finalExp)} ${isAutoExp ? "(*)" : ""}
                                         </div>
                                         <div style="display: flex; gap: 8px;">
-                                            <button type="button" onclick="editItem('${i.id}')" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
-                                            <button type="button" onclick="useItem('${i.id}')" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
+                                            <button type="button" onclick="editItem(${arg(i.id)})" class="btn-text-link" style="font-size: 16px;">⏮︎</button>
+                                            <button type="button" onclick="useItem(${arg(i.id)})" class="btn-on-action" style="font-size: 16px;">⏭︎</button>
                                         </div>
                                     </div>
                                 </div>`;
@@ -1483,7 +1557,9 @@ function renderVault() {
             </div>
         </details>`;
 
-    container.innerHTML = usingSection + stockSection;
+    const other=db.filter(i=>!["使用中","庫存","已用完"].includes(i.status));
+    const otherSection=other.length?'<div class="shelf-container"><div class="shelf-label">未定義狀態</div>'+other.map(i=>'<div>'+esc(i.id)+' · '+esc(i.name)+' · '+esc(i.status||"空白")+'</div>').join("")+'</div>':"";
+    container.innerHTML = usingSection + stockSection + otherSection;
     renderArchiveLog();
 }
 
@@ -1512,7 +1588,7 @@ function renderArchiveLog() {
                 const rawDate = (i.finishDate || "00000000").replace(/-/g, "");
                 return `
                 <div style="margin-bottom: 2px; display: flex; align-items: baseline; letter-spacing: -0.5px;">
-                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${rawDate}</span>
+                    <span style="color: #006600; font-size: 11px; margin-right: 15px;">${esc(rawDate)}</span>
                     <span style="
                         color: #009900;
                         font-size: 11px;
@@ -1520,9 +1596,9 @@ function renderArchiveLog() {
                         flex-grow: 1;
                         text-transform: uppercase;
                     ">
-                        ${i.name}
+                        ${esc(i.name)}
                     </span>
-                    <span style="color: #002200; font-size: 9px;">[X]</span>
+                    <span style="color: #668866; font-size: 9px;">${esc(i.id)} [X]</span>
                 </div>`;
             }).join("")}
             <div style="color: #002200; font-size: 9px; margin-top: 20px; border-top: 1px solid #050505;">
@@ -1532,75 +1608,40 @@ function renderArchiveLog() {
     `;
 }
 
-function clearArchive() {
-    const archiveCount = db.filter(i => i.status === "已用完").length;
-    if (archiveCount === 0 || !confirm(`CRITICAL: PURGE ${archiveCount} RECORDS?`)) return;
-    db = db.filter(i => i.status !== "已用完");
-    save();
-    refresh();
-}
+function clearArchive() { alert("為保留歷史紀錄，請直接在 archive 工作表確認後管理。"); }
 
 /* --- 匯出與匯入 --- */
 function exportDataToFile() {
-    if (!db || db.length === 0) {
-        alert("ERROR: DATABASE_IS_EMPTY");
-        return;
-    }
-
-    const backupData = {
-        version: "RETAIL_V52",
-        timestamp: new Date().toISOString(),
-        db: db,
-        cfg: cfg
-    };
-
-    const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-
-    const a = document.createElement("a");
-    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    a.href = url;
-    a.download = `RT_backup_${dateStr}.json`;
-    document.body.appendChild(a);
-    a.click();
-
-    setTimeout(() => {
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-    }, 0);
+    if(busy)return alert("請等待同步完成");
+    downloadJSON({version:"RETAIL_V3",timestamp:new Date().toISOString(),db:db.filter(i=>i.status!=="已用完"),archive:db.filter(i=>i.status==="已用完"),cfg},"RT_backup_"+todayLocal()+".json");
 }
 
 function importDataFromFile(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = function (e) {
-        try {
-            const json = JSON.parse(e.target.result);
-            const importedDb = json.db || (Array.isArray(json) ? json : null);
-
-            if (!importedDb) {
-                throw new Error("INVALID_FORMAT");
+    const file=event.target.files[0];event.target.value="";
+    if(!file||!guardWrite())return;
+    const reader=new FileReader();
+    reader.onload=()=>{
+        if(!guardWrite())return;
+        try{
+            const json=JSON.parse(reader.result);
+            const rows=Array.isArray(json)?json:[...(Array.isArray(json.db)?json.db:[]),...(Array.isArray(json.archive)?json.archive:[])];
+            if(!rows.length)throw Error("沒有可匯入的品項");
+            const seen=new Set(db.map(i=>i.id)), candidates=[];
+            for(const row of rows){
+                if(!row||typeof row!=="object"||Array.isArray(row))throw Error("無效品項");
+                const i=normItem(row);
+                if(i.id&&seen.has(i.id))continue;
+                if(i.id)seen.add(i.id);
+                if(!i.name.trim()||!i.category.trim()||!["庫存","使用中","已用完"].includes(i.status)||!["expiry","buyDate","openDate","finishDate"].every(k=>validDate(i[k])))throw Error("品項名稱、分類、狀態或日期不符："+i.name);
+                const fresh={id:generateNextId()};FIELDS.forEach(k=>fresh[k]=i[k]); candidates.push(fresh);
             }
-
-            if (confirm(`DETECTED: ${importedDb.length} RECORDS. OVERWRITE CURRENT DATABASE?`)) {
-                db = importedDb;
-                if (json.cfg) {
-                    cfg = json.cfg;
-                }
-                save();
-                refresh();
-                alert("PROTOCOL_RESTORE_SUCCESS");
-                location.reload();
-            }
-        } catch (err) {
-            alert("CRITICAL_ERROR: FILE_CORRUPTED_OR_INVALID");
-            console.error(err);
-        }
+            if(!candidates.length)return alert("所有 ID 已存在，未新增資料。");
+            if(candidates.length>100)throw Error("每次最多匯入 100 筆，請分批");
+            if(!confirm("新增 "+candidates.length+" 筆（已存在 ID 略過、新 ID 由伺服器產生、不覆蓋現有資料或分類設定），是否繼續？"))return;
+            db.push(...candidates);save();refresh();
+        }catch(e){alert("匯入取消："+e.message);}
     };
     reader.readAsText(file);
-    event.target.value = "";
 }
 
 window.onload = () => {
