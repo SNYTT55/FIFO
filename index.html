@@ -661,6 +661,7 @@ let cfg = {
 let activeCat = "";
 
 /* --- 共用工具函式：日期清理、效期推算、編號產生 --- */
+function localToday(){const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;}
 function cleanDateStr(dateStr) {
     if (!dateStr) return "";
     const str = String(dateStr);
@@ -691,7 +692,7 @@ function getFallbackExpiry(item, fallbackWhenMissing = "--") {
 }
 
 function generateNextId() {
-    if (!db || db.length === 0) return "R-001";
+    if (!db || db.length === 0) return "TMP-" + crypto.randomUUID();
 
     let maxNum = 0;
     db.forEach(item => {
@@ -705,7 +706,7 @@ function generateNextId() {
     });
 
     const nextNum = maxNum + 1;
-    return "R-" + String(nextNum).padStart(3, "0");
+    return "TMP-" + crypto.randomUUID();
 }
 
 function toggleScanner() {
@@ -713,69 +714,79 @@ function toggleScanner() {
 }
 
 /* --- 雲端與本地儲存 --- */
-function loadFromCloud() {
-    console.log("正在從 Google 試算表同步資料...");
-    fetch(`${API_URL}?action=load`)
-        .then(res => res.json())
-        .then(data => {
-            if (data.db && Array.isArray(data.db)) {
-                db = data.db.map(item => ({
-                    ...item,
-                    expiry: cleanDateStr(item.expiry),
-                    buyDate: cleanDateStr(item.buyDate),
-                    openDate: cleanDateStr(item.openDate),
-                    finishDate: cleanDateStr(item.finishDate)
-                }));
-            }
-            if (data.cfg) {
-                cfg.cats = data.cfg.cats || "";
-                cfg.subCats = (data.cfg.subCats && typeof data.cfg.subCats === "object") ? data.cfg.subCats : {};
-            }
-            refresh();
-            console.log("同步完成！");
-        })
-        .catch(err => {
-            console.error("雲端載入失敗，改用本地暫存", err);
-            const localDb = localStorage.getItem("retail_db");
-            const localCfg = localStorage.getItem("retail_cfg");
-            if (localDb) {
-                try { db = JSON.parse(localDb); } catch (_) {}
-            }
-            if (localCfg) {
-                try {
-                    const parsedCfg = JSON.parse(localCfg);
-                    cfg.cats = parsedCfg.cats || "";
-                    cfg.subCats = (parsedCfg.subCats && typeof parsedCfg.subCats === "object") ? parsedCfg.subCats : {};
-                } catch (_) {}
-            }
-            refresh();
-        });
+// Cloud writes are only available when served by Apps Script HtmlService.
+// Standalone file mode intentionally does not claim cloud synchronization.
+const HOSTED = typeof google !== 'undefined' && !!google.script && !!google.script.run;
+const PENDING_KEY = 'retail_pending_v2';
+let baseline = {db:[],archive:[],cfg:{cats:'',subCats:{}},versions:{},cfgVersion:''};
+let pending = [];
+let syncing = false;
+let changedDuringSync = false;
+let configPending = false;
+let loaded = false;
+function syncLabel(message) {
+    let el=document.getElementById('retail-sync-status');
+    if(!el){el=document.createElement('div');el.id='retail-sync-status';el.style.cssText='position:fixed;bottom:58px;right:10px;z-index:9999;background:#000;color:#8f8;border:1px solid #8f8;padding:8px;font:11px monospace;max-width:75vw';document.body.appendChild(el);}
+    el.textContent=message;
 }
-
-function save() {
-    localStorage.setItem("retail_db", JSON.stringify(db));
-    localStorage.setItem("retail_cfg", JSON.stringify(cfg));
-
-    fetch(API_URL, {
-        method: "POST",
-        mode: "no-cors",
-        headers: {
-            "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-            action: "save",
-            db: db,
-            cfg: cfg
-        })
-    })
-        .then(() => {
-            console.log("已同步至 Google 試算表");
-        })
-        .catch(err => {
-            console.error("同步雲端失敗", err);
-        });
+function localPersist(){try{localStorage.setItem('retail_db',JSON.stringify(db));localStorage.setItem('retail_cfg',JSON.stringify(cfg));localStorage.setItem(PENDING_KEY,JSON.stringify({pending,configPending}));}catch(e){syncLabel('LOCAL STORAGE FAILED: '+e.message);}}
+function hostedCall(name,arg){return new Promise((resolve,reject)=>{if(!HOSTED)return reject(new Error('Requires Apps Script hosted HTML'));google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[name](arg);});}
+function normalizeSnapshot(snap){return {db:snap.db||[],archive:snap.archive||[],cfg:snap.cfg||{cats:'',subCats:{}},versions:snap.versions||{},cfgVersion:snap.cfgVersion||''};}
+function applySnapshot(snap){baseline=normalizeSnapshot(snap);db=baseline.db.concat(baseline.archive).map(x=>({...x}));cfg=JSON.parse(JSON.stringify(baseline.cfg));}
+function queueChanges(){
+    const original=new Map(baseline.db.concat(baseline.archive).map(x=>[String(x.id),x]));
+    const current=new Map(db.map(x=>[String(x.id),x]));
+    const ops=[];
+    for(const [id,item] of current){const old=original.get(id);if(!old||JSON.stringify(item)!==JSON.stringify(old))ops.push({type:'upsert',id,item:{...item},base:old?baseline.versions[id]:null});}
+    for(const [id,old] of original)if(!current.has(id))ops.push({type:'delete',id,base:baseline.versions[id]});
+    pending=ops;
+    configPending=JSON.stringify(cfg)!==JSON.stringify(baseline.cfg);
+    localPersist();
 }
-
+async function loadFromCloud(){
+    try{
+        const saved=JSON.parse(localStorage.getItem(PENDING_KEY)||'{}');
+        const savedDb=JSON.parse(localStorage.getItem('retail_db')||'null');
+        const savedCfg=JSON.parse(localStorage.getItem('retail_cfg')||'null');
+        const hasPending=!!((saved.pending||[]).length||saved.configPending);
+        if(!HOSTED){if(savedDb)db=savedDb;if(savedCfg)cfg=savedCfg;loaded=true;refresh();syncLabel('LOCAL ONLY · open Apps Script /exec to sync');return;}
+        const snap=normalizeSnapshot(await hostedCall('getSnapshot'));
+        applySnapshot(snap);
+        if(hasPending){
+            pending=saved.pending||[];configPending=!!saved.configPending;
+            // Pending changes are preserved; never replace them with the new server snapshot.
+            for(const op of pending){if(op.type==='delete')db=db.filter(x=>String(x.id)!==op.id);else{const idx=db.findIndex(x=>String(x.id)===op.id);if(idx>=0)db[idx]=op.item;else db.push(op.item);}}
+            if(configPending&&savedCfg)cfg=savedCfg;
+        }
+        loaded=true;refresh();localPersist();syncLabel(hasPending?'PENDING CHANGES · retrying':'CLOUD LOADED');
+        if(hasPending)await flushChanges();
+    }catch(e){loaded=true;try{db=JSON.parse(localStorage.getItem('retail_db')||'[]');cfg=JSON.parse(localStorage.getItem('retail_cfg')||'{"cats":"","subCats":{}}');}catch(_){}refresh();syncLabel('OFFLINE · local data only: '+e.message);}
+}
+async function flushChanges(){
+    if(syncing||!HOSTED||!loaded)return;
+    if(!pending.length&&!configPending){syncLabel('CLOUD UP TO DATE');return;}
+    syncing=true;syncLabel('SYNCING · do not close this tab');
+    const sentOps=JSON.parse(JSON.stringify(pending));
+    const sentCfg=JSON.parse(JSON.stringify(cfg));
+    const sentConfigPending=configPending;
+    try{
+        const res=await hostedCall('syncChanges',{ops:sentOps,cfgChange:sentConfigPending,cfg:sentCfg,cfgBase:baseline.cfgVersion});
+        if(!res||!res.ok){syncLabel(res?.error==='CONFLICT'?'CONFLICT · changes preserved; export backup before resolving':'SYNC FAILED · changes preserved: '+(res?.error||'unknown'));return;}
+        const latestDb=changedDuringSync?JSON.parse(JSON.stringify(db)):null;
+        const latestCfg=changedDuringSync?JSON.parse(JSON.stringify(cfg)):null;
+        applySnapshot(res.snapshot);pending=[];configPending=false;
+        if(changedDuringSync){
+            // Preserve local in-flight changes, including deletions, by diffing against the sent state.
+            const sentState=new Map(sentOps.filter(x=>x.type==='upsert').map(x=>[x.id,JSON.stringify(x.item)]));
+            for(const x of latestDb){const id=String(x.id);if(sentState.get(id)!==JSON.stringify(x)){const idx=db.findIndex(y=>String(y.id)===id);if(idx>=0)db[idx]=x;else db.push(x);}}
+            cfg=latestCfg;
+            queueChanges();
+        }
+        localPersist();refresh();syncLabel(changedDuringSync?'NEW CHANGES PENDING':'CLOUD VERIFIED · saved');
+    }catch(e){syncLabel('SYNC FAILED · local changes preserved: '+e.message);}
+    finally{syncing=false;if(changedDuringSync){changedDuringSync=false;if(pending.length||configPending)void flushChanges();}}
+}
+function save(){if(syncing)changedDuringSync=true;if(!loaded){syncLabel('WAIT FOR INITIAL LOAD');return;}queueChanges();if(!HOSTED){syncLabel('LOCAL ONLY · pending changes not sent');return;}void flushChanges();}
 /* --- 辭典管理 --- */
 function renderDict() {
     const catList = cfg.cats ? cfg.cats.split(",").map(s => s.trim()).filter(Boolean) : [];
@@ -1152,7 +1163,7 @@ function finishItem(id) {
         const item = db.find(x => String(x.id) === String(id));
         if (item) {
             item.status = "已用完";
-            item.finishDate = new Date().toISOString().split("T")[0];
+            item.finishDate = localToday();
             save();
             refresh();
         }
@@ -1164,7 +1175,7 @@ function useItem(id) {
     if (!item) return;
 
     item.status = "使用中";
-    item.openDate = new Date().toISOString().split("T")[0];
+    if (!item.openDate) item.openDate = localToday();
     save();
     refresh();
 
@@ -1552,8 +1563,8 @@ function renderArchiveLog() {
 function clearArchive() {
     const archiveCount = db.filter(i => i.status === "已用完").length;
     if (archiveCount === 0 || !confirm(`CRITICAL: PURGE ${archiveCount} RECORDS?`)) return;
-    db = db.filter(i => i.status !== "已用完");
-    save();
+    alert("為避免永久刪除歷史紀錄，雲端版已停用批次清空。請逐筆刪除。");
+    return;
     refresh();
 }
 
@@ -1606,10 +1617,9 @@ function importDataFromFile(event) {
                 if (json.cfg) {
                     cfg = json.cfg;
                 }
-                save();
+                localPersist();
                 refresh();
-                alert("PROTOCOL_RESTORE_SUCCESS");
-                location.reload();
+                alert("備份已載入記憶體，但未覆寫雲端。請先匯出備份並逐筆確認；重新整理會回到雲端版本。");
             }
         } catch (err) {
             alert("CRITICAL_ERROR: FILE_CORRUPTED_OR_INVALID");
