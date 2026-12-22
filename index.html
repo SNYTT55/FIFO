@@ -711,7 +711,7 @@ const PROTOCOL = 3, CACHE = "retail_v3_snapshot", PENDING = "retail_v3_pending";
 const FIELDS = ["name","category","expiry","tags","單價","status","barcode","buyDate","subCat","openDate","finishDate","sub_categor"];
 let baseline = null, busy = false, writable = false, pending = null;
 let writeKey = "";
-try { writeKey = sessionStorage.getItem("retail_v3_key") || ""; pending = JSON.parse(localStorage.getItem(PENDING) || "null"); } catch (_) {}
+try { writeKey = localStorage.getItem("retail_v3_key") || ""; pending = JSON.parse(localStorage.getItem(PENDING) || "null"); } catch (_) {}
 const clone = x => JSON.parse(JSON.stringify(x));
 const stable = x => JSON.stringify(x, (_,v) => v && typeof v==="object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
 function esc(v) { return String(v ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
@@ -723,7 +723,7 @@ function setWriteKey() {
     const k=prompt("如需在網頁編輯，請輸入 GAS setupRetailVault 產生的私人寫入金鑰。留空可保持唯讀。",writeKey);
     if(k===null)return false;
     writeKey=k.trim();
-    try{if(writeKey)sessionStorage.setItem("retail_v3_key",writeKey);else sessionStorage.removeItem("retail_v3_key");}catch(_){}
+    try{if(writeKey)localStorage.setItem("retail_v3_key",writeKey);else localStorage.removeItem("retail_v3_key");}catch(_){}
     return Boolean(writeKey);
 }
 function guardWrite() {
@@ -843,7 +843,7 @@ async function save() {
             applySnapshot(res.snapshot,true);
         }else if(res.status==="CONFLICT"||res.status==="ERROR"){
             // Rejected before execution. Keep the intent as an exportable backup, do not retry automatically.
-            if(res.message?.startsWith("AUTH")){writeKey="";try{sessionStorage.removeItem("retail_v3_key");}catch(_){}}
+            if(res.message?.startsWith("AUTH")){writeKey="";try{localStorage.removeItem("retail_v3_key");}catch(_){}}
             if(validSnapshot(res.snapshot))applySnapshot(res.snapshot,true);else restoreBaseline();
             writable=false;statusLine("未寫入 · "+String(res.message||res.status)+" · 重新整理確認");
             alert("未寫入："+String(res.message||res.status)+"。異動已留在本機備份，可下載後重新整理確認。");
