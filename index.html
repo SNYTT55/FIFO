@@ -183,7 +183,7 @@
             padding: 12px 0;
             border-bottom: 1px solid #f0f0f0;
             width: 100%;
-            overflow: hidden;
+            overflow: visible;
         }
 
         .item-line:last-child {
@@ -258,18 +258,6 @@
             align-items: center;
             justify-content: center;
             -webkit-appearance: none;
-            appearance: none;
-        }
-
-        .btn-danger {
-            background: #ff0000;
-            color: #fff;
-            border: 2px solid var(--sys-border);
-            font-family: var(--sys-font);
-            font-weight: 900;
-            cursor: pointer;
-            box-shadow: 2px 2px 0px #000;
-            padding: 4px 12px;
             appearance: none;
         }
 
@@ -476,9 +464,10 @@
     </style>
 </head>
 <body>
-<div class="mono" style="padding:8px 12px;border-bottom:1px solid #ddd;font-size:11px;display:flex;align-items:center;gap:8px;">
-    <span id="sync-status" role="status" style="flex:1;overflow-wrap:anywhere;">CONNECTING...</span>
-    <button type="button" onclick="loadFromCloud(true)" style="font:inherit;flex-shrink:0;">重新整理</button>
+<div class="mono" style="padding:8px 12px;border-bottom:1px solid #ddd;font-size:11px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+    <span id="sync-status" role="status" style="flex:1;min-width:120px;overflow-wrap:anywhere;">CONNECTING...</span>
+    <button type="button" onclick="flushOptimisticSync(true)" style="font:inherit;flex-shrink:0;background:#000;color:#fff;border:1px solid #000;padding:3px 8px;cursor:pointer;">同步</button>
+    <button type="button" onclick="loadFromCloud(true)" style="font:inherit;flex-shrink:0;background:#fff;color:#000;border:1px solid #000;padding:3px 8px;cursor:pointer;">重整</button>
 </div>
 
 <div id="page-search" class="page active">
@@ -624,7 +613,7 @@
 
 <script>
 const API_URL = "https://script.google.com/macros/s/AKfycbxGx6H2Gj7RfiuhhD7RA7f9_XtU140qnGh1x9_zd70vw8d2T8FFFaOWJpKft8ZZCJQf/exec";
-const RETRY_QUEUE_KEY = "retail_retry_queue_v1";
+const DIRTY_KEY = "retail_dirty_v1";
 const DELETED_IDS_KEY = "retail_deleted_ids_v1";
 const FIELDS = ["name","category","expiry","tags","單價","status","barcode","buyDate","subCat","openDate","finishDate","sub_categor"];
 
@@ -633,13 +622,12 @@ let cfg = { cats: "", subCats: {} };
 let activeCat = "";
 let writeKey = "";
 let syncBusy = false;
-let hasRetryQueue = false;
+let isDirty = false;
 let deletedIds = [];
-let retryTimer = null;
 
 try {
     writeKey = localStorage.getItem("retail_v3_key") || "";
-    hasRetryQueue = Boolean(localStorage.getItem(RETRY_QUEUE_KEY));
+    isDirty = Boolean(localStorage.getItem(DIRTY_KEY));
     const savedDel = JSON.parse(localStorage.getItem(DELETED_IDS_KEY) || "[]");
     if (Array.isArray(savedDel)) deletedIds = savedDel.map(String);
 } catch (_) {}
@@ -703,22 +691,11 @@ function toggleScanner() {
     alert("[ BARCODE_SCANNER_PLACEHOLDER ]\n條碼相機掃描功能目前保留佔位提示，可手動輸入條碼。");
 }
 
-function setSyncStatus(msg, showRetry = false) {
+function setSyncStatus(msg, isError = false) {
     const el = document.getElementById("sync-status");
     if (!el) return;
-    el.innerHTML = "";
-    const text = document.createElement("span");
-    text.textContent = msg;
-    el.appendChild(text);
-
-    if (showRetry) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.textContent = "重試同步";
-        btn.style.cssText = "margin-left:8px;padding:2px 8px;font:inherit;font-weight:900;cursor:pointer;";
-        btn.onclick = () => flushOptimisticSync(true);
-        el.appendChild(btn);
-    }
+    el.textContent = msg;
+    el.style.color = isError ? "#d00000" : "#000";
 }
 
 function setWriteKey() {
@@ -729,7 +706,6 @@ function setWriteKey() {
         if (writeKey) localStorage.setItem("retail_v3_key", writeKey);
         else localStorage.removeItem("retail_v3_key");
     } catch (_) {}
-    if (writeKey && (hasRetryQueue || deletedIds.length > 0)) flushOptimisticSync(true);
     return Boolean(writeKey);
 }
 
@@ -742,16 +718,8 @@ function writeLocalCache() {
 }
 
 function buildOpsFromCache() {
-    let cachedDb = [];
-    let cachedCfg = { cats: "", subCats: {} };
-    try {
-        cachedDb = JSON.parse(localStorage.getItem("retail_db") || "[]");
-        cachedCfg = JSON.parse(localStorage.getItem("retail_cfg") || '{"cats":"","subCats":{}}');
-    } catch (_) {}
-
     const ops = [];
-    const activeCache = Array.isArray(cachedDb) ? cachedDb : db;
-    activeCache.forEach(item => {
+    db.forEach(item => {
         if (!item || !item.id) return;
         const idStr = String(item.id);
         const isTemp = idStr.startsWith("tmp-") || idStr.startsWith("TMP-");
@@ -767,7 +735,7 @@ function buildOpsFromCache() {
         ops.push({ type: "delete", id: String(id) });
     });
 
-    return { ops, cfgChange: cachedCfg };
+    return { ops, cfgChange: cfg };
 }
 
 function applyIdMap(idMap) {
@@ -781,18 +749,23 @@ function applyIdMap(idMap) {
 
 async function loadFromCloud(manual = false) {
     if (manual) closeEntry();
-    setSyncStatus("同步讀取中...");
+    setSyncStatus("讀取雲端中...");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
     try {
         const res = await fetch(`${API_URL}?action=load&_=${Date.now()}`, {
             cache: "no-store",
-            redirect: "follow"
+            redirect: "follow",
+            signal: controller.signal
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.status !== "SUCCESS") throw new Error(data.message || "讀取失敗");
+        const rawText = await res.text();
+        let data;
+        try { data = JSON.parse(rawText); } catch (_) {
+            throw new Error("回傳非 JSON（請檢查部署權限）");
+        }
+        if (!res.ok || data.status !== "SUCCESS") throw new Error(data.message || `HTTP ${res.status}`);
 
-        const pendingLocal = hasRetryQueue || deletedIds.length > 0;
-        if (!pendingLocal) {
+        if (!isDirty && deletedIds.length === 0) {
             const active = Array.isArray(data.db) ? data.db : [];
             const archived = Array.isArray(data.archive) ? data.archive : [];
             const map = new Map();
@@ -817,7 +790,7 @@ async function loadFromCloud(manual = false) {
             setSyncStatus("SYNCED · 雲端最新");
         } else {
             refresh();
-            setSyncStatus("有待重試異動 · 保留本機畫面", true);
+            setSyncStatus("有本機未同步變更（請按「同步」）", true);
         }
     } catch (err) {
         try {
@@ -827,21 +800,19 @@ async function loadFromCloud(manual = false) {
             if (localCfg && typeof localCfg === "object") cfg = localCfg;
         } catch (_) {}
         refresh();
-        setSyncStatus(`離線快取模式（${err.message}）`, hasRetryQueue || deletedIds.length > 0);
+        const msg = err.name === "AbortError" ? "讀取逾時（12s）" : err.message;
+        setSyncStatus(`離線快取（${msg}）`, true);
+    } finally {
+        clearTimeout(timer);
     }
 }
 
+/* 極簡模式：異動只存本機，手動按「同步」才送出，避免連點打爆 GAS 鎖 */
 function save() {
     writeLocalCache();
-    try {
-        localStorage.setItem(RETRY_QUEUE_KEY, "1");
-        hasRetryQueue = true;
-    } catch (_) {}
-
-    clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => {
-        void flushOptimisticSync(false);
-    }, 250);
+    isDirty = true;
+    try { localStorage.setItem(DIRTY_KEY, "1"); } catch (_) {}
+    setSyncStatus("已存本機 · 請按右上「同步」", false);
 }
 
 async function flushOptimisticSync(askKeyIfMissing = false) {
@@ -849,13 +820,16 @@ async function flushOptimisticSync(askKeyIfMissing = false) {
     if (!writeKey) {
         if (askKeyIfMissing && !setWriteKey()) return;
         if (!writeKey) {
-            setSyncStatus("已存本機 · 尚未設定寫入金鑰", true);
+            setSyncStatus("尚未設定寫入金鑰", true);
             return;
         }
     }
 
     syncBusy = true;
-    setSyncStatus("背景同步中...");
+    setSyncStatus("同步中...");
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
 
     try {
         const payload = buildOpsFromCache();
@@ -864,6 +838,7 @@ async function flushOptimisticSync(askKeyIfMissing = false) {
             method: "POST",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             redirect: "follow",
+            signal: controller.signal,
             body: JSON.stringify({
                 key: writeKey,
                 ops: payload.ops,
@@ -871,9 +846,14 @@ async function flushOptimisticSync(askKeyIfMissing = false) {
             })
         });
 
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.status !== "SUCCESS") throw new Error(data.message || "寫入失敗");
+        const rawText = await res.text();
+        let data;
+        try { data = JSON.parse(rawText); } catch (_) {
+            throw new Error("回傳非 JSON（可能還在排隊或權限頁）");
+        }
+        if (!res.ok || data.status !== "SUCCESS") {
+            throw new Error(data.message || `HTTP ${res.status}`);
+        }
 
         applyIdMap(data.idMap);
 
@@ -899,17 +879,17 @@ async function flushOptimisticSync(askKeyIfMissing = false) {
         }
 
         deletedIds = deletedIds.filter(id => !sentDeletedIds.includes(String(id)));
-        try {
-            localStorage.removeItem(RETRY_QUEUE_KEY);
-            hasRetryQueue = false;
-        } catch (_) {}
+        isDirty = false;
+        try { localStorage.removeItem(DIRTY_KEY); } catch (_) {}
         writeLocalCache();
 
         refresh();
         setSyncStatus("SYNCED · 已同步至試算表");
     } catch (err) {
-        setSyncStatus(`同步失敗（已存本機）：${err.message}`, true);
+        const msg = err.name === "AbortError" ? "同步逾時（12s）" : err.message;
+        setSyncStatus(`未同步：${msg}`, true);
     } finally {
+        clearTimeout(timer);
         syncBusy = false;
     }
 }
@@ -1324,6 +1304,7 @@ function getRecommended() {
 
 function quickUse(id) { useItem(id); getRecommended(); }
 
+/* 還原截圖裡的原本排版 */
 function renderVault() {
     const container = document.getElementById("vault-shelves-container");
     const today = todayLocal();
@@ -1428,7 +1409,7 @@ function renderArchiveLog() {
 
 function exportDataToFile() {
     const payload = {
-        version: "RETAIL_OPTIMISTIC_V1",
+        version: "RETAIL_MANUAL_SYNC_V1",
         timestamp: new Date().toISOString(),
         db: db.filter(i => i.status !== "已用完"),
         archive: db.filter(i => i.status === "已用完"),
@@ -1470,7 +1451,7 @@ function importDataFromFile(event) {
             if (!added) return alert("沒有新增任何品項");
             save();
             refresh();
-            alert(`已匯入 ${added} 筆並排入同步`);
+            alert(`已匯入 ${added} 筆至本機，確認無誤後請按「同步」`);
         } catch (err) {
             alert("匯入失敗：" + err.message);
         }
